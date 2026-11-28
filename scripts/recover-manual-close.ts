@@ -6,12 +6,13 @@ import { ExchangeConnection } from "../src/models/exchangeConnectionModel.js";
 import { decryptCredentials } from "../src/services/exchangeConnectionService.js";
 import { exchangeApi, type ExchangeRequest } from "../src/services/exchangeApiService.js";
 import { getExchangeMode } from "../src/services/exchangeEnvironment.js";
-import { readEntry, readConfirmedExit } from "../src/services/tradeProtectionService.js";
+import { readConfirmedExit } from "../src/services/tradeProtectionService.js";
 import { futuresSymbol } from "../src/services/futuresExchangeService.js";
 import { D } from "../src/services/tradeRiskService.js";
 import { processTradeClose } from "../src/services/profitSharingService.js";
 import type { ExchangeId } from "../src/types/index.js";
 import { recoveryFailure } from "./recoveryDiagnostics.js";
+import { recoverBitgetEntry } from "./recoverBitgetEntry.js";
 
 let stage = "connecting to database";
 let currentTradeId: string | undefined;
@@ -68,7 +69,7 @@ async function main() {
     };
     const symbol = futuresSymbol(exchange, trade.pair);
     stage = "reading entry order";
-    const entry = await readEntry(exchange, readOnly, symbol, trade.exchangeOrderId);
+    const entry = await recoverBitgetEntry(readOnly, symbol, trade.exchangeOrderId, trade.exchangeClientOrderId, trade.createdAt, trade.closedAt);
     if (entry.pending || !entry.filled || !new D(entry.price || "0").gt(0)) throw new Error(`${trade.tradeId}: a completed entry fill could not be verified.`);
     stage = "reading exit history";
     const exit = await readConfirmedExit(exchange, readOnly, symbol, entry, trade.direction as "buy" | "sell");
