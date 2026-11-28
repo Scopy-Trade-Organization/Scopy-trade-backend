@@ -42,3 +42,19 @@ test("available entry details do not require a history request", async () => {
   const result = await recoverBitgetEntry(async () => { calls++; return { data: row }; }, "LINKUSDT", "entry", "client", created, closed);
   assert.equal(result.price, "9.044"); assert.equal(calls, 1);
 });
+
+test("history diagnostics distinguish an absent order from a client ID mismatch", async () => {
+  for (const orderId of ["entry", "different"]) {
+    const api: ExchangeRequest = async (_method, path) => {
+      if (path.endsWith("order-info")) throw missing();
+      return { data: { list: [{ ...row, orderId, clientOid: "different-client" }] } };
+    };
+    await assert.rejects(recoverBitgetEntry(api, "LINKUSDT", "entry", "client", created, closed), (error: any) => {
+      assert.match(error.message, /UTA history returned 1 rows/);
+      assert.match(error.message, orderId === "entry" ? /exchange order ID matches: 1/ : /exchange order ID matches: 0/);
+      assert.match(error.message, /client order ID matches: 0/);
+      assert.match(error.message, /does not establish that the order was Classic/);
+      return error.code === "ORDER_REVIEW_REQUIRED";
+    });
+  }
+});
