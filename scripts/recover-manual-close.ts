@@ -8,11 +8,12 @@ import { exchangeApi, type ExchangeRequest } from "../src/services/exchangeApiSe
 import { getExchangeMode } from "../src/services/exchangeEnvironment.js";
 import { readConfirmedExit } from "../src/services/tradeProtectionService.js";
 import { futuresSymbol } from "../src/services/futuresExchangeService.js";
-import { D } from "../src/services/tradeRiskService.js";
+import { D, TradeRiskError } from "../src/services/tradeRiskService.js";
 import { processTradeClose } from "../src/services/profitSharingService.js";
 import type { ExchangeId } from "../src/types/index.js";
 import { recoveryFailure } from "./recoveryDiagnostics.js";
 import { recoverBitgetEntry } from "./recoverBitgetEntry.js";
+import { recoverBitgetFills } from "./recoverBitgetFills.js";
 
 let stage = "connecting to database";
 let currentTradeId: string | undefined;
@@ -69,17 +70,29 @@ async function main() {
     };
     const symbol = futuresSymbol(exchange, trade.pair);
     stage = "reading entry order";
-    const entry = await recoverBitgetEntry(readOnly, symbol, trade.exchangeOrderId, trade.exchangeClientOrderId, trade.createdAt, trade.closedAt);
-    if (entry.pending || !entry.filled || !new D(entry.price || "0").gt(0)) throw new Error(`${trade.tradeId}: a completed entry fill could not be verified.`);
-    stage = "reading exit history";
-    const exit = await readConfirmedExit(exchange, readOnly, symbol, entry, trade.direction as "buy" | "sell");
-    if (!exit) throw new Error(`${trade.tradeId}: matching exit fills unavailable. Inspect Bitget order/fill history; no prices were guessed.`);
-    const quantity = new D(exit.orderQuantity).mul(trade.sizing?.exchangeInstrumentRules.contractSize ?? "1").toFixed();
-    const pnl = new D(exit.exitPrice).minus(entry.price).mul(quantity).mul(trade.direction === "buy" ? 1 : -1).toFixed(6);
-    const plan = { trade, entryFillPrice: entry.price as string, exitPrice: exit.exitPrice, quantity };
+    let recovered: { entryFillPrice: string; exitPrice: string; orderQuantity: string; evidence: unknown } | undefined;
+    try {
+      const entry = await recoverBitgetEntry(readOnly, symbol, trade.exchangeOrderId, trade.exchangeClientOrderId, trade.createdAt, trade.closedAt);
+      if (entry.pending || !entry.filled || !new D(entry.price || "0").gt(0)) throw new Error(`${trade.tradeId}: a completed entry fill could not be verified.`);
+      stage = "reading exit history";
+      const exit = await readConfirmedExit(exchange, readOnly, symbol, entry, trade.direction as "buy" | "sell");
+      if (exit) recovered = { entryFillPrice: entry.price, exitPrice: exit.exitPrice, orderQuantity: exit.orderQuantity, evidence: { source: "bitget-uta-order-history" } };
+    } catch (error) {
+      if (!(error instanceof TradeRiskError) || error.code !== "ORDER_REVIEW_REQUIRED") throw error;
+      console.log(`${trade.tradeId}: order records unavailable; checking actual executions by exchange order ID.`);
+    }
+    if (!recovered) {
+      stage = "reading execution history";
+      recovered = await recoverBitgetFills(readOnly, { orderId: trade.exchangeOrderId, clientOrderId: trade.exchangeClientOrderId ?? null,
+        symbol, direction: trade.direction as "buy" | "sell", requestedQuantity: trade.sizing?.orderQuantity ?? trade.quantity, closedAt: trade.closedAt });
+    }
+    const quantity = new D(recovered.orderQuantity).mul(trade.sizing?.exchangeInstrumentRules.contractSize ?? "1").toFixed();
+    const pnl = new D(recovered.exitPrice).minus(recovered.entryFillPrice).mul(quantity).mul(trade.direction === "buy" ? 1 : -1).toFixed(6);
+    const plan = { trade, entryFillPrice: recovered.entryFillPrice, exitPrice: recovered.exitPrice, quantity,
+      orderQuantity: recovered.orderQuantity, evidence: recovered.evidence };
     plans.push(plan);
     console.log(JSON.stringify({ tradeId: trade.tradeId, from: trade.status, to: "closed", entryFillPrice: plan.entryFillPrice,
-      exitPrice: plan.exitPrice, quantity, realizedPnl: pnl, closedAt: trade.closedAt }));
+      exitPrice: plan.exitPrice, quantity, realizedPnl: pnl, closedAt: trade.closedAt, evidence: plan.evidence }));
   }
   if (!values.apply) {
     console.log("Preview only. No database records or exchange positions changed. Add --apply to persist these corrections using normal profit sharing.");
@@ -92,7 +105,8 @@ async function main() {
     endpoint = undefined;
     const updated = await Trade.updateOne({ _id: plan.trade._id, status: "cancelled", closedVia: "manual",
       updatedAt: plan.trade.updatedAt, realizedPnl: null, exitPrice: null, feeStatus: null },
-    { $set: { entryFillPrice: plan.entryFillPrice, quantity: plan.quantity } });
+    { $set: { entryFillPrice: plan.entryFillPrice, entryFilledQuantity: plan.orderQuantity, quantity: plan.quantity,
+      rawStatusResponse: { ...(plan.trade.rawStatusResponse ?? {}), recovery: { evidence: plan.evidence, recoveredAt: new Date() } } } });
     if (updated.matchedCount !== 1) throw new Error(`${plan.trade.tradeId}: changed during preview; rerun recovery.`);
     await processTradeClose(String(plan.trade._id), plan.exitPrice, "manual");
     console.log(`${plan.trade.tradeId}: recovered (including normal copy fee accounting).`);
