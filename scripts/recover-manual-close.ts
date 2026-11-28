@@ -11,6 +11,11 @@ import { futuresSymbol } from "../src/services/futuresExchangeService.js";
 import { D } from "../src/services/tradeRiskService.js";
 import { processTradeClose } from "../src/services/profitSharingService.js";
 import type { ExchangeId } from "../src/types/index.js";
+import { recoveryFailure } from "./recoveryDiagnostics.js";
+
+let stage = "connecting to database";
+let currentTradeId: string | undefined;
+let endpoint: string | undefined;
 
 const { values } = parseArgs({ options: {
   "trade-id": { type: "string" }, apply: { type: "boolean", default: false },
@@ -26,11 +31,15 @@ async function main() {
   if (!values["trade-id"] || !/^SCT-[A-F0-9]{12}$/.test(values["trade-id"])) throw new Error("Specify --trade-id SCT-XXXXXXXXXXXX.");
   if (!process.env.MONGO_URI) throw new Error("MONGO_URI is required.");
   await mongoose.connect(process.env.MONGO_URI, { autoIndex: false, autoCreate: false, serverSelectionTimeoutMS: 15000 });
+  stage = "finding source trade and copies";
   const source = await Trade.findOne({ tradeId: values["trade-id"], tradeOrigin: "pro" }).lean();
   if (!source) throw new Error("Source pro trade not found in the configured database.");
   const trades = [source, ...await Trade.find({ sourceTradeId: source._id, tradeOrigin: "copy" }).lean()];
   const plans = [];
   for (const trade of trades) {
+    currentTradeId = trade.tradeId;
+    stage = "validating stored trade";
+    endpoint = undefined;
     if (trade.status === "closed" && trade.exitPrice != null && trade.realizedPnl != null) {
       console.log(JSON.stringify({ tradeId: trade.tradeId, status: "already recovered" }));
       continue;
@@ -44,6 +53,7 @@ async function main() {
     if (!connection?.encryptedApiKey || !connection.encryptedApiSecret || !trade.exchangeOrderId) throw new Error(`${trade.tradeId}: exchange credentials/order ID unavailable.`);
     const exchange = connection.exchange as ExchangeId;
     if (exchange !== "bitget") throw new Error(`${trade.tradeId}: this recovery command currently supports Bitget only.`);
+    stage = "decrypting exchange credentials";
     const credentials = decryptCredentials({ exchange, apiKey: connection.encryptedApiKey,
       apiSecret: connection.encryptedApiSecret,
       ...(connection.encryptedPassphrase ? { passphrase: connection.encryptedPassphrase } : {}) });
@@ -53,11 +63,14 @@ async function main() {
     // This wrapper cannot submit an order or change an exchange position.
     const readOnly: ExchangeRequest = (method, path, params = {}) => {
       if (method !== "GET") throw new Error("Recovery only permits exchange GET requests.");
+      endpoint = path;
       return api(method, path, path === "/api/v3/trade/history-orders" ? { ...params, endTime: String(end) } : params);
     };
     const symbol = futuresSymbol(exchange, trade.pair);
+    stage = "reading entry order";
     const entry = await readEntry(exchange, readOnly, symbol, trade.exchangeOrderId);
     if (entry.pending || !entry.filled || !new D(entry.price || "0").gt(0)) throw new Error(`${trade.tradeId}: a completed entry fill could not be verified.`);
+    stage = "reading exit history";
     const exit = await readConfirmedExit(exchange, readOnly, symbol, entry, trade.direction as "buy" | "sell");
     if (!exit) throw new Error(`${trade.tradeId}: matching exit fills unavailable. Inspect Bitget order/fill history; no prices were guessed.`);
     const quantity = new D(exit.orderQuantity).mul(trade.sizing?.exchangeInstrumentRules.contractSize ?? "1").toFixed();
@@ -73,6 +86,9 @@ async function main() {
   }
   // Validate every account before beginning writes. Re-running skips completed repairs.
   for (const plan of plans) {
+    currentTradeId = plan.trade.tradeId;
+    stage = "saving recovered closure";
+    endpoint = undefined;
     const updated = await Trade.updateOne({ _id: plan.trade._id, status: "cancelled", closedVia: "manual",
       updatedAt: plan.trade.updatedAt, realizedPnl: null, exitPrice: null, feeStatus: null },
     { $set: { entryFillPrice: plan.entryFillPrice, quantity: plan.quantity } });
@@ -85,8 +101,6 @@ async function main() {
 try { await main(); }
 catch (error) {
   // Never dump transport errors: they can contain signed request headers.
-  console.error(error instanceof mongoose.Error || (error instanceof Error && error.name.startsWith("Mongo"))
-    ? "Database operation failed. Verify MONGO_URI and database access."
-    : error instanceof Error && error.constructor === Error ? error.message : "Recovery failed. Check exchange access and history availability.");
+  console.error(JSON.stringify({ tradeId: currentTradeId, stage, endpoint, error: recoveryFailure(error) }, null, 2));
   process.exitCode = 1;
 } finally { await mongoose.disconnect(); }
