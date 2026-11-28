@@ -83,6 +83,10 @@ const tradeSchema = new Schema(
       type: String,
       required: true,
     },
+    // Cumulative entry execution in exchange-native quantity units; never reduced by exits.
+    entryFilledQuantity: { type: String, default: null },
+    exchangeCloseOrderId: { type: String, default: null },
+    exchangeCloseClientOrderId: { type: String, default: null },
     status: {
       type: String,
       enum: ["pending", "filled", "closed", "cancelled", "failed"],

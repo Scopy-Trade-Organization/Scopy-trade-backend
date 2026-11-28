@@ -4,6 +4,7 @@ import { TradeRiskError, D } from "./tradeRiskService.js";
 import { getFuturesContext, configureLeverage, refreshAvailableFuturesBalance } from "./futuresExchangeService.js";
 import { verifyOrRecoverProtection, ProtectionFailure } from "./tradeProtectionService.js";
 import { processTradeClose } from "./profitSharingService.js";
+import { unfilledTradeFilter } from "./tradeFillService.js";
 import { randomUUID } from "crypto";
 import mongoose from "mongoose";
 import { Signal } from "../models/signalModel.js";
@@ -278,17 +279,26 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
     await attempt.save();
     try {
       await (dependencies.verifyOrRecoverProtection ?? verifyOrRecoverProtection)(exchange, { ...orderParams,
-        orderId: placed.orderId, clientOrderId: exchangeClientOrderId, orderQuantity: sizing.orderQuantity });
+        tradeId: String(attempt._id), orderId: placed.orderId, clientOrderId: exchangeClientOrderId, orderQuantity: sizing.orderQuantity });
     } catch (error) {
       if (error instanceof ProtectionFailure) {
+        const latest = await Trade.findById(attempt._id).lean();
+        if (error.recovery === "cancelled" && (latest?.status === "filled" || latest?.entryFillPrice || new D(latest?.entryFilledQuantity || "0").gt(0))) error.recovery = "review";
         attempt.protectionStatus = error.recovery === "review" ? "review" : "failed";
         attempt.protectionError = error.message;
         attempt.protectionDiagnostics = error.diagnostics;
         attempt.monitoringError = error.message;
         if (error.closedQuantity) attempt.quantity = error.closedQuantity;
         if (error.entryFillPrice) attempt.entryFillPrice = error.entryFillPrice;
-        if (error.recovery === "cancelled") attempt.status = "cancelled";
         await attempt.save();
+        if (error.recovery === "cancelled") {
+          const cancelled = await Trade.updateOne({ _id: attempt._id, ...unfilledTradeFilter }, { $set: { status: "cancelled", closedAt: new Date() } });
+          if (!cancelled.matchedCount) {
+            error.recovery = "review";
+            error.message = "A fill was recorded during protection recovery. The trade remains under review and was not cancelled.";
+            await Trade.updateOne({ _id: attempt._id, status: { $in: ["pending", "filled"] } }, { $set: { protectionStatus: "review", protectionError: error.message } });
+          }
+        }
         if (error.recovery === "closed" && error.exitPrice) await processTradeClose(String(attempt._id), error.exitPrice, "manual");
         if (error.recovery === "review") await (dependencies.startMonitoring ?? (id => getTradeMonitorService().startMonitoring(id)))(String(attempt._id)).catch(() => undefined);
         return tradeOutcome(502, { success: false, code: error.recovery === "review" ? "ORDER_REVIEW_REQUIRED" : error.code,

@@ -1,5 +1,6 @@
 import { BITGET_ORDER_SUBSCRIPTION } from "./bitgetUtaService.js";
 import { enforceStoredTradeProtection } from "./tradeProtectionService.js";
+import { recordEntryFill } from "./tradeFillService.js";
 /**
  * tradeMonitorService.ts
  *
@@ -519,6 +520,8 @@ export class TradeMonitorService extends EventEmitter {
     }
     if (!monitored) return;
 
+    if (orderId === monitored.exchangeOrderId) await recordEntryFill(monitored.tradeId, "bybit", order);
+
     const statusMap: Record<string, string> = {
       New: "pending",
       PartiallyFilled: "pending",
@@ -641,6 +644,7 @@ export class TradeMonitorService extends EventEmitter {
     );
     if (!monitored) return;
     if (orderId !== monitored.exchangeOrderId && !(order.reduceOnly === true || order.reduceOnly === "true")) return;
+    if (orderId === monitored.exchangeOrderId) await recordEntryFill(monitored.tradeId, "okx", order);
     await this.reconcileEntryOrder(wsConn, monitored);
   }
 
@@ -812,6 +816,8 @@ export class TradeMonitorService extends EventEmitter {
           trade.pair.replace(/[-/]/g, "").toUpperCase() === String(order.instId || order.symbol || "").replace(/[-/]/g, "").toUpperCase() &&
           (order.reduceOnly === true || ["YES", "yes"].includes(order.reduceOnly) || order.tradeSide === "close"));
         if (!monitored) continue;
+
+        if (String(orderId) === monitored.exchangeOrderId) await recordEntryFill(monitored.tradeId, "bitget", order);
 
         await this.reconcileEntryOrder(wsConn, monitored);
       }

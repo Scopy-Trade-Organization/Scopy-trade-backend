@@ -18,6 +18,7 @@ import { ExchangeId } from "../types/index.js";
 import { queueCopiedTradeUpdate, triggerCopiedTradeClosures } from "../services/copiedTradeUpdateService.js";
 import { withCurrentMarketPrices } from "../services/tradeMarketPriceService.js";
 import { processTradeClose } from "../services/profitSharingService.js";
+import { unfilledTradeFilter } from "../services/tradeFillService.js";
 
 export const getProTrades = async (req: Request, res: Response) => {
   try {
@@ -404,6 +405,7 @@ export const closeProTrade = async (req: Request, res: Response) => {
     // The close helper checks actual fills and exposure. A cancelled remainder
     // can still have a filled position that must be closed and receive P&L.
     const result = await closeTradeOrder(exchange, {
+      tradeId: String(trade._id), createdAt: trade.createdAt,
       credentials,
       pair: trade.pair,
       direction: trade.direction as "buy" | "sell",
@@ -414,18 +416,16 @@ export const closeProTrade = async (req: Request, res: Response) => {
     });
 
     const monitor = getTradeMonitorService();
-    await monitor.stopMonitoring(String(trade._id));
     if (result.status === "cancelled") {
-      trade.status = "cancelled";
-      trade.closedAt = new Date();
-      trade.closedVia = "manual";
-      trade.wsMonitoringActive = false;
-      trade.monitoringStatus = "disconnected";
-      await trade.save();
+      const cancelled = await Trade.updateOne({ _id: trade._id, ...unfilledTradeFilter }, { $set: {
+        status: "cancelled", closedAt: new Date(), closedVia: "manual", wsMonitoringActive: false, monitoringStatus: "disconnected",
+      } });
+      if (!cancelled.matchedCount) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "A fill was recorded during cancellation. The trade remains under reconciliation.");
     } else {
       await Trade.updateOne({ _id: trade._id }, { $set: { ...(result.closedQuantity ? { quantity: result.closedQuantity } : {}), ...(result.entryFillPrice ? { entryFillPrice: result.entryFillPrice } : {}) } });
       await processTradeClose(String(trade._id), result.exitPrice!, "manual");
     }
+    await monitor.stopMonitoring(String(trade._id));
 
     // Deliberately do not await copy closures. The pro close has succeeded and the propagation has been triggered.
     triggerCopiedTradeClosures(String(trade._id));

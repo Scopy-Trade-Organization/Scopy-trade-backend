@@ -9,6 +9,8 @@ import {
 import { D, decimal, TradeRiskError, type RiskSnapshot } from "./tradeRiskService.js";
 import { exchangeApi } from "./exchangeApiService.js";
 import crypto from "crypto";
+import { Trade } from "../models/tradeModel.js";
+import { cachedBitgetEntry, recordEntryFill, submitRecordedClose } from "./tradeFillService.js";
 import { RawCredentials, ExchangeId } from "../types/index.js";
 import {
   http,
@@ -78,6 +80,8 @@ export interface AmendTradeResult {
 }
 
 export interface ManualCloseParams {
+  tradeId?: string;
+  createdAt?: Date;
   credentials: RawCredentials;
   pair: string;
   direction: "buy" | "sell";
@@ -669,10 +673,10 @@ export async function getOrderStatus(
       normalizePairForExchange(exchange, pair),
       orderId,
     );
-    const status = entry.pending
-      ? "pending"
-      : entry.filled
-        ? "filled"
+    const status = entry.filled
+      ? "filled"
+      : entry.pending
+        ? "pending"
         : ["Rejected", "rejected", "failed"].includes(entry.state)
           ? "failed"
           : "cancelled";
@@ -710,7 +714,9 @@ export async function closeTradeOrder(
 ): Promise<ManualCloseResult> {
   const api = request,
     symbol = normalizePairForExchange(exchange, params.pair);
-  let entry = await readEntry(exchange, api, symbol, params.orderId);
+  const storedEntry = params.tradeId ? await Trade.findById(params.tradeId).lean() : null;
+  let entry = await readEntry(exchange, api, symbol, params.orderId, undefined, params.createdAt?.getTime(), storedEntry ? cachedBitgetEntry(storedEntry) : undefined);
+  if (params.tradeId) await recordEntryFill(params.tradeId, exchange, entry.row);
   if (entry.pending) {
     await api(
       "POST",
@@ -727,6 +733,7 @@ export async function closeTradeOrder(
     );
     for (let i = 0; i < 4; i++) {
       entry = await readEntry(exchange, api, symbol, params.orderId);
+      if (params.tradeId) await recordEntryFill(params.tradeId, exchange, entry.row);
       if (!entry.pending) break;
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
@@ -750,6 +757,10 @@ export async function closeTradeOrder(
         "The position is already flat, but its actual exit price is unavailable. Monitoring must reconcile its exit before profit sharing is recorded.",
       );
     }
+    const stored = params.tradeId ? await Trade.findById(params.tradeId).lean() : null;
+    if (params.status === "filled" || stored?.status === "filled" || stored?.entryFillPrice || new D(stored?.entryFilledQuantity || "0").gt(0)) {
+      throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "This trade has recorded fills. Missing exit data cannot turn it into a cancelled trade.");
+    }
     return { status: "cancelled", exitPrice: null, raw: {} };
   }
   const nativeQty = new D(
@@ -762,6 +773,8 @@ export async function closeTradeOrder(
   const maxQuantity =
     params.sizing?.orderQuantity ??
     (exchange === "okx" ? entry.quantity : params.quantity);
+  const enteredQty = new D(exchange === "okx" ? entry.row.accFillSz : entry.row.cumExecQty);
+  if (nativeQty.gt(enteredQty)) throw new TradeRiskError("POSITION_CHANGED", "The live position exceeds this entry's verified fills. Reconciliation is required before closing.");
   if (nativeQty.gt(maxQuantity))
     throw new TradeRiskError(
       "POSITION_CHANGED",
@@ -784,7 +797,13 @@ export async function closeTradeOrder(
     );
   const side = params.direction === "buy" ? "sell" : "buy";
   const clientId = `scc${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
-  const close =
+  if (params.tradeId) {
+    // Claim the close before submission. A lost response must not cause a second exit.
+    const claimed = await Trade.updateOne({ _id: params.tradeId, status: { $in: ["pending", "filled"] }, exchangeCloseClientOrderId: null },
+      { $set: { exchangeCloseClientOrderId: clientId } });
+    if (!claimed.matchedCount) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "A close is already submitted or the trade changed. Monitoring will reconcile the actual exit.");
+  }
+  const close = await submitRecordedClose(params.tradeId, clientId, async () =>
     exchange === "bybit"
       ? await api("POST", "/v5/order/create", {
           category: "linear",
@@ -816,13 +835,14 @@ export async function closeTradeOrder(
             qty: nativeQty.toFixed(),
             reduceOnly: "yes",
             clientOid: clientId,
-          });
+          }));
   const id =
     exchange === "bybit"
       ? close.result?.orderId
       : exchange === "okx"
         ? close.data?.[0]?.ordId
         : close.data?.orderId;
+  if (params.tradeId && id) await Trade.updateOne({ _id: params.tradeId, exchangeCloseClientOrderId: clientId }, { $set: { exchangeCloseOrderId: String(id) } });
   for (let i = 0; i < 5; i++) {
     const exit = await readEntry(
       exchange,
@@ -835,16 +855,19 @@ export async function closeTradeOrder(
       !(await position(exchange, api, symbol)) &&
       exit.filled &&
       new D(exit.price || "0").gt(0)
-    )
+    ) {
+      const allExits = enteredQty.gt(nativeQty) ? await readConfirmedExit(exchange, api, symbol, entry, params.direction) : null;
+      if (enteredQty.gt(nativeQty) && !allExits) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "The remaining position closed, but earlier partial exits still need reconciliation.");
       return {
         status: "closed",
-        exitPrice: exit.price,
-        closedQuantity: nativeQty
+        exitPrice: allExits?.exitPrice ?? exit.price,
+        closedQuantity: new D(allExits?.orderQuantity ?? nativeQty)
           .mul(params.sizing?.exchangeInstrumentRules.contractSize ?? "1")
           .toFixed(),
         entryFillPrice: entry.price,
         raw: close,
       };
+    }
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
   throw new TradeRiskError(

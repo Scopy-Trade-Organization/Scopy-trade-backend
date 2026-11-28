@@ -1,5 +1,6 @@
 import { ProtectionFailure, recordProtectionFailure } from "./tradeProtectionService.js";
-import { validateAmendmentRisk } from "./tradeRiskService.js";
+import { validateAmendmentRisk, TradeRiskError } from "./tradeRiskService.js";
+import { unfilledTradeFilter } from "./tradeFillService.js";
 import { Trade } from "../models/tradeModel.js";
 import { ExchangeConnection } from "../models/exchangeConnectionModel.js";
 import { amendTradeOrder, closeTradeOrder, getOrderStatus } from "./tradeService.js";
@@ -166,6 +167,7 @@ async function closeOneCopiedTrade(tradeId: string): Promise<void> {
     ...(connection.encryptedPassphrase ? { passphrase: connection.encryptedPassphrase } : {}),
   });
   const closed = await closeTradeOrder(exchange, {
+    tradeId: String(trade._id), createdAt: trade.createdAt,
     credentials,
     pair: trade.pair,
     direction: trade.direction as "buy" | "sell",
@@ -176,16 +178,17 @@ async function closeOneCopiedTrade(tradeId: string): Promise<void> {
   });
 
   const monitor = getTradeMonitorService();
-  await monitor.stopMonitoring(String(trade._id));
   if (closed.status === "cancelled") {
-    await Trade.updateOne(
-      { _id: trade._id },
+    const cancelled = await Trade.updateOne(
+      { _id: trade._id, ...unfilledTradeFilter },
       { $set: { status: "cancelled", closedAt: new Date(), closedVia: "manual", sourceTradeClosedAt: null, sourceTradeCloseMessage: null } },
     );
+    if (!cancelled.matchedCount) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "A copied entry fill was recorded during cancellation; exit reconciliation is required.");
   } else {
     await Trade.updateOne({ _id: trade._id }, { $set: { ...(closed.closedQuantity ? { quantity: closed.closedQuantity } : {}), ...(closed.entryFillPrice ? { entryFillPrice: closed.entryFillPrice } : {}) } });
     await processTradeClose(String(trade._id), closed.exitPrice!, "manual");
   }
+  await monitor.stopMonitoring(String(trade._id));
   const updated = await Trade.findById(trade._id).lean();
   monitor.emit("tradeUpdate", {
     tradeId: String(trade._id),

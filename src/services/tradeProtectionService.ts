@@ -9,8 +9,11 @@ import { Trade } from "../models/tradeModel.js";
 import { ExchangeConnection } from "../models/exchangeConnectionModel.js";
 import { decryptCredentials } from "./exchangeConnectionService.js";
 import { processTradeClose } from "./profitSharingService.js";
+import { cachedBitgetEntry, recordEntryFill, submitRecordedClose, unfilledTradeFilter } from "./tradeFillService.js";
 
 export interface ProtectedOrder {
+  tradeId?: string;
+  entrySnapshot?: any;
   credentials: RawCredentials; pair: string; direction: "buy" | "sell";
   orderId: string; clientOrderId: string; quantity: string; orderQuantity: string;
   entryPrice: string; tp: string; sl: string; marginMode: string; sizing?: RiskSnapshot;
@@ -31,6 +34,18 @@ export class ProtectionFailure extends TradeRiskError {
   }
 }
 const same = (a: any, b: string) => { try { return new D(a).eq(b); } catch { return false; } };
+function hasExecuted(value: unknown, state: string): boolean {
+  if (value == null || value === "") {
+    if (["Cancelled", "PartiallyFilledCanceled", "Filled", "Deactivated", "Rejected", "filled", "cancelled", "canceled", "rejected"].includes(state)) {
+      throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "Terminal entry status has no verified executed quantity. Cancellation cannot be inferred.");
+    }
+    return false;
+  }
+  const qty = new D(String(value));
+  if (!qty.isFinite() || qty.lt(0)) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "Invalid entry executed quantity.");
+  if (["Filled", "filled"].includes(state) && !qty.gt(0)) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "Filled entry has no executed quantity.");
+  return qty.gt(0);
+}
 /** Restrict diagnostic snapshots to protection fields; never retain entire exchange rows. */
 function protectionFields(row: any) {
   const fields = ["orderId", "symbol", "category", "status", "orderStatus", "side", "posSide", "qty", "total",
@@ -40,26 +55,40 @@ function protectionFields(row: any) {
     typeof value === "boolean" || typeof value === "number" && Number.isFinite(value) ||
     typeof value === "string" && value.length <= 128));
 }
-export async function readEntry(exchange: ExchangeId, api: ExchangeRequest, symbol: string, id: string, clientId?: string) {
+export async function readEntry(exchange: ExchangeId, api: ExchangeRequest, symbol: string, id: string, clientId?: string, historySince?: number | null, knownEntry?: any) {
   if (exchange === "bybit") {
     const query = { category: "linear", symbol, ...(id ? { orderId: id } : { orderLinkId: clientId }) };
     const recent = await api("GET", "/v5/order/realtime", query);
     const row = recent.result?.list?.[0] ?? (await api("GET", "/v5/order/history", query)).result?.list?.[0];
     if (!row) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "The exchange has not returned this order. Keep its client order ID for reconciliation.");
-    return { row, state: row.orderStatus, pending: ["New", "PartiallyFilled", "Untriggered"].includes(row.orderStatus), filled: new D(row.cumExecQty || "0").gt(0), quantity: row.qty, price: row.avgPrice };
+    return { row, state: row.orderStatus, pending: ["New", "PartiallyFilled", "Untriggered"].includes(row.orderStatus), filled: hasExecuted(row.cumExecQty, row.orderStatus), quantity: row.qty, price: row.avgPrice };
   }
   if (exchange === "okx") {
     const result = await api("GET", "/api/v5/trade/order", { instId: symbol, ...(id ? { ordId: id } : { clOrdId: clientId }) });
     const row = result.data?.[0];
     if (!row) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "OKX order details are unavailable.");
-    return { row, state: row.state, pending: ["live", "partially_filled"].includes(row.state), filled: new D(row.accFillSz || "0").gt(0), quantity: row.sz, price: row.avgPx };
+    return { row, state: row.state, pending: ["live", "partially_filled"].includes(row.state), filled: hasExecuted(row.accFillSz, row.state), quantity: row.sz, price: row.avgPx };
   }
-  const result = await api("GET", "/api/v3/trade/order-info", { ...(id ? { orderId: id } : { clientOid: clientId }) });
+  let result;
+  try {
+    result = await api("GET", "/api/v3/trade/order-info", { ...(id ? { orderId: id } : { clientOid: clientId }) });
+  } catch (error) {
+    if (historySince === null || !(error instanceof ExchangeRequestError) || error.details.exchangeCode !== "25204") throw error;
+    const rows = await bitgetOrderHistory(api, symbol, historySince ?? Date.now() - 7 * 86400000);
+    const matches = rows.filter(row => row.symbol === symbol && row.category === BITGET_CATEGORY &&
+      (id ? row.orderId === id : clientId && row.clientOid === clientId));
+    const cached = knownEntry?.orderId === id && knownEntry?.symbol === symbol && knownEntry?.category === BITGET_CATEGORY &&
+      ["filled", "cancelled"].includes(knownEntry?.orderStatus) && Number(knownEntry?.cumExecQty) > 0 && Number(knownEntry?.avgPrice) > 0;
+    if (matches.length !== 1 && !(matches.length === 0 && cached)) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "Bitget entry is unavailable in order details and history. Fill reconciliation remains pending; the trade was not cancelled.");
+    result = { data: matches[0] ?? knownEntry };
+  }
   const row = result.data;
   if (!row) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "Bitget order details are unavailable.");
   const state = row.orderStatus;
   if (!["live", "new", "partially_filled", "filled", "cancelled"].includes(state)) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "Bitget UTA returned an unrecognized order state.");
   if (row.symbol && row.symbol !== symbol) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "Bitget returned a different symbol for this order.");
+  if (row.cumExecQty == null || row.cumExecQty === "" || !new D(row.cumExecQty).isFinite() || new D(row.cumExecQty).lt(0) ||
+      state === "filled" && !new D(row.cumExecQty).gt(0)) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "Bitget entry execution quantity could not be verified.");
   return { row, state, pending: ["live", "new", "partially_filled"].includes(state), filled: new D(row.cumExecQty || "0").gt(0) || state === "filled", quantity: row.qty, price: row.avgPrice };
 }
 export async function position(exchange: ExchangeId, api: ExchangeRequest, symbol: string) {
@@ -94,9 +123,11 @@ export async function readConfirmedExit(exchange: ExchangeId, api: ExchangeReque
     const time = Number(row.createdTime ?? row.cTime);
     const reduce = row.reduceOnly === true || ["true", "YES", "yes"].includes(row.reduceOnly) || row.tradeSide === "close";
     const side = String(row.side || "").toLowerCase();
-    const filled = ["Filled", "filled", "full_fill"].includes(row.orderStatus ?? row.state ?? row.status);
+    // A cancelled remainder can still have executions that contribute to the exit.
+    const filled = ["Filled", "filled", "full_fill", "Cancelled", "cancelled", "canceled", "PartiallyFilledCanceled"].includes(row.orderStatus ?? row.state ?? row.status);
     if (!reduce || !filled || time < opened || side !== (direction === "buy" ? "sell" : "buy")) continue;
     const qty = new D(exchange === "bybit" ? row.cumExecQty : exchange === "okx" ? row.accFillSz : row.cumExecQty);
+    if (!qty.gt(0)) continue;
     const price = new D(row.avgPrice ?? row.avgPx ?? row.priceAvg);
     if (!qty.gt(0) || !price.gt(0)) continue;
     quantity = quantity.plus(qty); value = value.plus(qty.mul(price));
@@ -107,7 +138,8 @@ export async function readConfirmedExit(exchange: ExchangeId, api: ExchangeReque
 
 export async function hasProtection(exchange: ExchangeId, p: ProtectedOrder, api: ExchangeRequest, report?: (code: string, details?: Record<string, unknown>) => void) {
   const fail = (code: string, details?: Record<string, unknown>) => { report?.(code, details); return false; };
-  const symbol = futuresSymbol(exchange, p.pair), entry = await readEntry(exchange, api, symbol, p.orderId);
+  const symbol = futuresSymbol(exchange, p.pair), entry = await readEntry(exchange, api, symbol, p.orderId, undefined, undefined, p.entrySnapshot);
+  if (p.tradeId) await recordEntryFill(p.tradeId, exchange, entry.row);
   if (!same(entry.quantity, p.orderQuantity) || (!entry.pending && !entry.filled)) return fail("ENTRY_STATE_OR_QUANTITY_MISMATCH", {
     state: entry.state, quantity: entry.quantity, expectedQuantity: p.orderQuantity,
   });
@@ -230,24 +262,35 @@ export async function setBitgetPositionProtection(api: ExchangeRequest, symbol: 
 async function recoverUnprotected(exchange: ExchangeId, p: ProtectedOrder, api: ExchangeRequest): Promise<ProtectionFailure> {
   const symbol = futuresSymbol(exchange, p.pair);
   try {
-    let entry = await readEntry(exchange, api, symbol, p.orderId);
+    let entry = await readEntry(exchange, api, symbol, p.orderId, undefined, undefined, p.entrySnapshot);
+    if (p.tradeId) await recordEntryFill(p.tradeId, exchange, entry.row);
     if (entry.pending) {
       const path = exchange === "bybit" ? "/v5/order/cancel" : exchange === "okx" ? "/api/v5/trade/cancel-order" : "/api/v3/trade/cancel-order";
       await api("POST", path, exchange === "bybit" ? { category: "linear", symbol, orderId: p.orderId } : exchange === "okx" ? { instId: symbol, ordId: p.orderId } : { symbol, category: BITGET_CATEGORY, orderId: p.orderId });
       entry = await readEntry(exchange, api, symbol, p.orderId);
+      if (p.tradeId) await recordEntryFill(p.tradeId, exchange, entry.row);
       if (entry.pending) return new ProtectionFailure(p.orderId, "review");
     }
     const live = await position(exchange, api, symbol);
-    if (!live) return new ProtectionFailure(p.orderId, entry.filled ? "review" : "cancelled");
+    if (!live) {
+      const stored = p.tradeId ? await Trade.findById(p.tradeId).lean() : null;
+      const knownFill = entry.filled || stored?.status === "filled" || !!stored?.entryFillPrice || new D(stored?.entryFilledQuantity || "0").gt(0);
+      return new ProtectionFailure(p.orderId, knownFill ? "review" : "cancelled");
+    }
     const qty = D.min(positionQuantity(exchange, live), p.orderQuantity).toFixed();
     const side = p.direction === "buy" ? "sell" : "buy";
     const clientId = `scr${randomUUID().replace(/-/g, "").slice(0, 24)}`;
-    const close = exchange === "bybit"
+    if (p.tradeId) {
+      const claimed = await Trade.updateOne({ _id: p.tradeId, status: { $in: ["pending", "filled"] }, exchangeCloseClientOrderId: null }, { $set: { exchangeCloseClientOrderId: clientId } });
+      if (!claimed.matchedCount) return new ProtectionFailure(p.orderId, "review");
+    }
+    const close = await submitRecordedClose(p.tradeId, clientId, async () => exchange === "bybit"
       ? await api("POST", "/v5/order/create", { category: "linear", symbol, side: side === "buy" ? "Buy" : "Sell", orderType: "Market", qty, positionIdx: 0, reduceOnly: true, orderLinkId: clientId })
       : exchange === "okx"
         ? await api("POST", "/api/v5/trade/order", { instId: symbol, tdMode: p.marginMode, side, posSide: "net", ordType: "market", sz: qty, reduceOnly: true, clOrdId: clientId })
-        : await api("POST", "/api/v3/trade/place-order", { symbol, category: BITGET_CATEGORY, marginMode: "isolated", side, orderType: "market", qty, reduceOnly: "yes", clientOid: clientId });
+        : await api("POST", "/api/v3/trade/place-order", { symbol, category: BITGET_CATEGORY, marginMode: "isolated", side, orderType: "market", qty, reduceOnly: "yes", clientOid: clientId }));
     const id = exchange === "bybit" ? close.result?.orderId : exchange === "okx" ? close.data?.[0]?.ordId : close.data?.orderId;
+    if (p.tradeId && id) await Trade.updateOne({ _id: p.tradeId, exchangeCloseClientOrderId: clientId }, { $set: { exchangeCloseOrderId: String(id) } });
     for (let attempt = 0; attempt < 3; attempt++) {
       const exit = await readEntry(exchange, api, symbol, String(id || ""), clientId);
       if (!(await position(exchange, api, symbol)) && exit.filled && new D(exit.price || "0").gt(0)) return new ProtectionFailure(p.orderId, "closed", exit.price,
@@ -306,12 +349,13 @@ export function enforceStoredTradeProtection(id: string): Promise<boolean> {
         ...(connection.encryptedPassphrase ? { passphrase: connection.encryptedPassphrase } : {}) });
       const api = exchangeApi(exchange, credentials), symbol = futuresSymbol(exchange, trade.pair);
       stage = "entry_lookup";
-      const entry = await readEntry(exchange, api, symbol, trade.exchangeOrderId || "", trade.exchangeClientOrderId || undefined);
+      let entry = await readEntry(exchange, api, symbol, trade.exchangeOrderId || "", trade.exchangeClientOrderId || undefined, trade.createdAt.getTime(), cachedBitgetEntry(trade));
       const orderId = String(exchange === "bybit" ? entry.row.orderId : exchange === "okx" ? entry.row.ordId : entry.row.orderId);
       if (!orderId || orderId === "undefined") throw new TradeRiskError("ORDER_ID_UNAVAILABLE", "Order ID unavailable.");
       trade.exchangeOrderId = orderId;
+      if (trade.isModified("exchangeOrderId")) await trade.save();
+      await recordEntryFill(id, exchange, entry.row);
       if (entry.filled && new D(entry.price || "0").gt(0)) trade.entryFillPrice = entry.price;
-      await trade.save();
       const sizing = trade.sizing as RiskSnapshot | null;
       let quantity = sizing?.orderQuantity ?? trade.quantity;
       if (!sizing && exchange === "okx") {
@@ -321,7 +365,8 @@ export function enforceStoredTradeProtection(id: string): Promise<boolean> {
       stage = "position_lookup";
       const live = await position(exchange, api, symbol);
       if (!entry.pending && !entry.filled && !live) {
-        await Trade.updateOne({ _id: id, status: { $in: ["pending", "filled"] } }, { $set: { status: "cancelled", closedAt: new Date() } });
+        const cancelled = await Trade.updateOne({ _id: id, ...unfilledTradeFilter }, { $set: { status: "cancelled", closedAt: new Date() } });
+        if (!cancelled.matchedCount) throw new TradeRiskError("FILL_STATE_CONFLICT", "An earlier fill is recorded. Exit reconciliation is required; this trade cannot be cancelled.");
         return false;
       }
       if (entry.filled && !live) {
@@ -329,7 +374,9 @@ export function enforceStoredTradeProtection(id: string): Promise<boolean> {
         if (entry.pending) {
           await api("POST", exchange === "bybit" ? "/v5/order/cancel" : exchange === "okx" ? "/api/v5/trade/cancel-order" : "/api/v3/trade/cancel-order",
             exchange === "bybit" ? { category: "linear", symbol, orderId } : exchange === "okx" ? { instId: symbol, ordId: orderId } : { symbol, category: BITGET_CATEGORY, orderId });
-          if ((await readEntry(exchange, api, symbol, orderId)).pending) throw new TradeRiskError("ORDER_CANCEL_UNCONFIRMED", "Remaining entry cancellation is unconfirmed.");
+          entry = await readEntry(exchange, api, symbol, orderId);
+          await recordEntryFill(id, exchange, entry.row);
+          if (entry.pending) throw new TradeRiskError("ORDER_CANCEL_UNCONFIRMED", "Remaining entry cancellation is unconfirmed.");
         }
         const exit = await readConfirmedExit(exchange, api, symbol, entry, trade.direction as "buy" | "sell");
         if (!exit || await position(exchange, api, symbol)) throw new TradeRiskError("EXIT_UNVERIFIABLE", "Actual exit could not be reconciled.");
@@ -339,12 +386,13 @@ export function enforceStoredTradeProtection(id: string): Promise<boolean> {
         return false;
       }
       stage = "verification";
-      await verifyOrRecoverProtection(exchange, { credentials, pair: trade.pair, direction: trade.direction as "buy" | "sell",
+      await verifyOrRecoverProtection(exchange, { tradeId: id, credentials, pair: trade.pair, direction: trade.direction as "buy" | "sell",
+        entrySnapshot: exchange === "bitget" ? entry.row : undefined,
         orderId, clientOrderId: trade.exchangeClientOrderId || `sc${String(trade._id)}`, quantity: trade.quantity, orderQuantity: quantity,
         entryPrice: trade.entryPrice, sl: trade.sl, tp: trade.tp, marginMode: trade.marginMode || (exchange === "okx" ? "isolated" : "crossed"),
         ...(sizing ? { sizing } : {}) }, api);
       await Trade.updateOne({ _id: id, status: { $in: ["pending", "filled"] } }, { $set: {
-        ...(entry.filled && !entry.pending ? { status: "filled" } : {}),
+        ...(entry.filled ? { status: "filled" } : {}),
         protectionStatus: "confirmed", protectionCheckedAt: new Date(), protectionError: null, protectionDiagnostics: null,
         ...(sizing && trade.entryFillPrice ? { "sizing.acceptedEntryPrice": trade.entryFillPrice,
           "sizing.estimatedRiskAtFill": new D(trade.entryFillPrice).minus(trade.sl).abs().mul(trade.quantity)
@@ -365,10 +413,10 @@ export function enforceStoredTradeProtection(id: string): Promise<boolean> {
         protectionStatus: failure && failure.recovery !== "review" ? "failed" : "review",
         protectionError: failure?.message ?? "Exchange protection could not be verified; review required.",
         protectionDiagnostics: diagnostics, protectionCheckedAt: new Date(),
-        ...(failure?.recovery === "cancelled" ? { status: "cancelled" } : {}),
         ...(failure?.closedQuantity ? { quantity: failure.closedQuantity } : {}),
         ...(failure?.entryFillPrice ? { entryFillPrice: failure.entryFillPrice } : {}),
       } });
+      if (failure?.recovery === "cancelled") await Trade.updateOne({ _id: id, ...unfilledTradeFilter }, { $set: { status: "cancelled", closedAt: new Date() } });
       if (failure?.recovery === "closed" && failure.exitPrice) await processTradeClose(id, failure.exitPrice, "manual");
       return false;
     }
@@ -381,9 +429,9 @@ export async function recordProtectionFailure(id: string, failure: ProtectionFai
   await Trade.updateOne({ _id: id, status: { $in: ["pending", "filled"] } }, { $set: {
     protectionStatus: failure.recovery === "review" ? "review" : "failed", protectionError: failure.message,
     protectionDiagnostics: failure.diagnostics, protectionCheckedAt: new Date(),
-    ...(failure.recovery === "cancelled" ? { status: "cancelled", closedAt: new Date() } : {}),
     ...(failure.closedQuantity ? { quantity: failure.closedQuantity } : {}),
     ...(failure.entryFillPrice ? { entryFillPrice: failure.entryFillPrice } : {}),
   } });
+  if (failure.recovery === "cancelled") await Trade.updateOne({ _id: id, ...unfilledTradeFilter }, { $set: { status: "cancelled", closedAt: new Date() } });
   if (failure.recovery === "closed" && failure.exitPrice) await processTradeClose(id, failure.exitPrice, "manual");
 }

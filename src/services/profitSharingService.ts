@@ -25,7 +25,9 @@ function calculateRealizedPnl(
   const entry = Number(entryFillPrice);
   const exit = Number(exitPrice);
   const qty = Number(quantity);
-  if (![entry, exit, qty].every(Number.isFinite)) return 0;
+  if (![entry, exit, qty].every(Number.isFinite) || entry <= 0 || exit <= 0 || qty <= 0) {
+    throw new Error("Actual positive entry/exit prices and filled quantity are required to record trade P&L.");
+  }
   return direction === "buy" ? (exit - entry) * qty : (entry - exit) * qty;
 }
 
@@ -58,6 +60,9 @@ export async function processTradeClose(
     };
   }
 
+  if (Number(trade.entryFilledQuantity || 0) > 0 && !(Number(trade.entryFillPrice) > 0)) {
+    throw new Error("Actual entry fill price is missing. Keep this trade under reconciliation instead of using the requested entry price.");
+  }
   const pnl = calculateRealizedPnl(
     trade.direction as "buy" | "sell",
     trade.entryFillPrice || trade.entryPrice,

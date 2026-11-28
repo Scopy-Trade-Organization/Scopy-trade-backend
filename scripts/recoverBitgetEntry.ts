@@ -7,7 +7,7 @@ import { TradeRiskError } from "../src/services/tradeRiskService.js";
 export async function recoverBitgetEntry(api: ExchangeRequest, symbol: string, orderId: string,
   clientOrderId: string | null | undefined, createdAt: Date, closedAt: Date) {
   try {
-    return await readEntry("bitget", api, symbol, orderId);
+    return await readEntry("bitget", api, symbol, orderId, undefined, null);
   } catch (error) {
     if (!(error instanceof ExchangeRequestError) || error.details.exchangeCode !== "25204") throw error;
   }
