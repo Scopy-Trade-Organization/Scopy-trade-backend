@@ -80,7 +80,7 @@ export async function processTradeClose(
           status: "closed",
           exitPrice,
           closedVia,
-          closedAt: new Date(),
+          closedAt: trade.closedAt || new Date(),
           realizedPnl: pnl.toFixed(6),
           platformFee: platformFee.toFixed(6),
           platformShare: platformShare.toFixed(6),

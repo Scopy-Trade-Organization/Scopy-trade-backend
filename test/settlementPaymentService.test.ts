@@ -141,6 +141,25 @@ test("trade close accrues settlement debt exactly once under concurrent requests
   assert.equal((await Trade.findById(id).lean())?.settlementInvoicePending, false);
 });
 
+test("recovering a cancelled manual close preserves its date and accrues copy debt once", async () => {
+  const userId = new mongoose.Types.ObjectId(), id = new mongoose.Types.ObjectId();
+  const closedAt = new Date("2026-11-27T16:00:38.049Z");
+  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), settlementOwedUnits: 0 });
+  await Trade.collection.insertOne({ _id: id, userId, pair: "LINKUSDT", direction: "buy", quantity: "6",
+    entryPrice: "9.044", entryFillPrice: "9.040", status: "cancelled", closedVia: "manual", closedAt,
+    tradeOrigin: "copy", signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId() });
+  await processTradeClose(String(id), "9.100", "manual");
+  await processTradeClose(String(id), "9.100", "manual");
+  const stored = await Trade.findById(id).lean();
+  assert.equal(stored?.status, "closed");
+  assert.equal(stored?.closedAt?.toISOString(), closedAt.toISOString());
+  assert.equal(stored?.exitPrice, "9.100");
+  assert.equal(stored?.realizedPnl, "0.360000");
+  assert.equal(stored?.tradeResult, "profit");
+  assert.equal(stored?.platformFee, "0.072000");
+  assert.equal((await User.findById(userId).lean())?.settlementOwedUnits, 72000);
+});
+
 test("manual closes classify actual profit, loss and breakeven for both trader types", async () => {
   for (const tradeOrigin of ["pro", "copy"] as const) {
     for (const direction of ["buy", "sell"] as const) {
