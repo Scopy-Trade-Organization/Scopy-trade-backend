@@ -30,7 +30,7 @@ tradeRouter.get(
   fetchExchangeBalances,
 );
 
-// Returns a single trade with populated signal and exchange connection info.
+// Returns a single trade with exchange connection info.
 tradeRouter.get(
   "/:tradeId",
   requireRole(["CopyTrader", "ProTrader"]),

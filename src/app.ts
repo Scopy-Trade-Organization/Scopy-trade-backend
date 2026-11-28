@@ -19,8 +19,6 @@ import { sanitize } from "./middleware/mongodbSantizer.js";
 import { csrfProtection } from "./middleware/csrfProtection.js";
 import proTraderDashboardRouter from "./routes/proTraderDashboardRoutes.js";
 import copyTraderDashboardRouter from "./routes/copyTraderDashboardRoutes.js";
-import temporaryWithdrawalRouter from "./routes/temporaryWithdrawalRoutes.js";
-import { resumePendingProfitCredits } from "./services/profitSharingService.js";
 // import "./config/passport.js";
 
 // Rate limiting configuration
@@ -52,7 +50,6 @@ export async function initializeTradeMonitoring(): Promise<void> {
   await Trade.createIndexes();
   await tradeMonitor.resumeActiveMonitoring();
   tradeMonitor.startBackgroundReconciliation();
-  await resumePendingProfitCredits();
   console.log("[App] Trade monitor resumed active monitoring");
 }
 
@@ -111,7 +108,6 @@ app.use("/api/admin/auth", adminAuthRouter);
 app.use("/api/pro-trader/dashboard", proTraderDashboardRouter);
 app.use("/api/copy-trader/dashboard", copyTraderDashboardRouter);
 app.use("/api/trades", tradeRouter);
-app.use("/api/temporary", temporaryWithdrawalRouter);
 
 export { server };
 export default app;

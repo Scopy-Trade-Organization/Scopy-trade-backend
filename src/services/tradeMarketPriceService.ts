@@ -1,9 +1,11 @@
+import { settlementShares } from "../helpers/settlement.js";
 import { getCurrentPrice } from "./tradeService.js";
 import { ExchangeId } from "../types/index.js";
 
 type TradeWithExchange = {
   pair: string;
   status: string;
+  platformFee?: string | null;
   exchangeConnectionId?: unknown;
 };
 
@@ -20,7 +22,7 @@ export async function withCurrentMarketPrices<T extends TradeWithExchange>(
   return Promise.all(
     trades.map(async (trade) => {
       if (!['pending', 'filled'].includes(trade.status)) {
-        return { ...trade, currentMarketPrice: null, currentMarketPriceUpdatedAt: null };
+        return { ...trade, ...settlementShares(trade.platformFee), currentMarketPrice: null, currentMarketPriceUpdatedAt: null };
       }
 
       const connection = trade.exchangeConnectionId as { exchange?: string } | null;
@@ -28,7 +30,7 @@ export async function withCurrentMarketPrices<T extends TradeWithExchange>(
         ? connection.exchange
         : undefined;
       if (!exchange) {
-        return { ...trade, currentMarketPrice: null, currentMarketPriceUpdatedAt: null };
+        return { ...trade, ...settlementShares(trade.platformFee), currentMarketPrice: null, currentMarketPriceUpdatedAt: null };
       }
 
       const key = `${exchange}:${trade.pair}`;
@@ -43,6 +45,7 @@ export async function withCurrentMarketPrices<T extends TradeWithExchange>(
       const currentMarketPrice = await price;
       return {
         ...trade,
+        ...settlementShares(trade.platformFee),
         currentMarketPrice,
         currentMarketPriceUpdatedAt: currentMarketPrice ? quotedAt : null,
       };

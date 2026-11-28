@@ -19,6 +19,7 @@ import { Notification } from "../src/models/notificationModel.js";
 import { Trade } from "../src/models/tradeModel.js";
 import User from "../src/models/userModel.js";
 import { processTradeClose, getProfitShareSummary } from "../src/services/profitSharingService.js";
+import { getProTrades, getProTradeCopiers } from "../src/controllers/proTraderDashboardController.js";
 
 const wallet = TronWeb.address.fromPrivateKey("1".padStart(64, "0")) as string;
 const senderKey = "2".padStart(64, "0");
@@ -70,10 +71,10 @@ after(async () => { await mongoose.disconnect(); await replica?.stop(); });
 test("invoice creation, notification, chain completion and earnings are idempotent", async () => {
   const copierId = new mongoose.Types.ObjectId(), proId = new mongoose.Types.ObjectId();
   const sourceId = new mongoose.Types.ObjectId(), tradeId = new mongoose.Types.ObjectId();
-  await User.collection.insertMany([{ _id: copierId, email: "copier@example.com", traderID: "copy-test", role: "CopyTrader", settlementOwedUnits: 12_000_000 }, { _id: proId, email: "pro@example.com", traderID: "pro-test", proBalanceUnits: 0 }]);
-  await Trade.collection.insertMany([{ _id: sourceId, tradeOrigin: "pro", userId: proId, signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId() }, {
-    _id: tradeId, userId: copierId, sourceTradeId: sourceId, signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", status: "closed",
-    platformFee: "12.000000", proTraderShare: "6.000000", feeStatus: "pending", proTraderCreditStatus: "pending",
+  await User.collection.insertMany([{ _id: copierId, email: "copier@example.com", traderID: "copy-test", role: "CopyTrader", settlementOwed: mongoose.Types.Decimal128.fromString("12.000000") }, { _id: proId, email: "pro@example.com", traderID: "pro-test", proBalanceUnits: 0 }]);
+  await Trade.collection.insertMany([{ _id: sourceId, tradeOrigin: "pro", userId: proId, exchangeConnectionId: new mongoose.Types.ObjectId() }, {
+    _id: tradeId, userId: copierId, sourceTradeId: sourceId, exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", status: "closed",
+    platformFee: "12.000000", feeStatus: "pending",
   }]);
   const invoices = await Promise.all([ensureSettlement(copierId), ensureSettlement(copierId)]);
   const invoice = invoices[0]!;
@@ -81,14 +82,14 @@ test("invoice creation, notification, chain completion and earnings are idempote
   assert.equal(await Notification.countDocuments({ userId: copierId, kind: "settlement_due" }), 1);
   assert.equal((await Trade.findById(tradeId).lean())?.feeStatus, "processing");
   // Fees accruing after invoice creation must remain owed after this invoice is paid.
-  await User.updateOne({ _id: copierId }, { $inc: { settlementOwedUnits: 2_000_000 } });
+  await User.updateOne({ _id: copierId }, { $inc: { settlementOwed: mongoose.Types.Decimal128.fromString("2.000000") } });
   const { tx, info } = receipt(invoice);
   const factory = (() => ({ post: async (path: string) => ({ data: path.endsWith("gettransactionbyid") ? tx : info }) })) as any;
   await verifySettlement(copierId, String(invoice._id), hash, factory);
   await verifySettlement(copierId, String(invoice._id), hash, factory);
   assert.equal((await Transaction.findOne({ type: "settlement", _id: invoice._id }).lean())?.status, "COMPLETED");
   assert.equal((await Trade.findById(tradeId).lean())?.feeStatus, "collected");
-  assert.equal((await User.findById(copierId).lean())?.settlementOwedUnits, 2_000_000);
+  assert.equal((await User.findById(copierId).lean())?.settlementOwed?.toString(), "2.000000");
   assert.equal((await getProfitShareSummary(copierId)).pendingAmount, "2.000000");
   assert.equal((await User.findById(proId).lean())?.proBalanceUnits, 6_000_000);
   assert.equal(await Earning.countDocuments({ tradeId }), 1);
@@ -101,17 +102,52 @@ test("invoice creation, notification, chain completion and earnings are idempote
   assert.equal(await ensureSettlement(copierId), null);
 });
 
+test("100 USDT copy profit accrues 20 USDT debt and credits 10 USDT to the pro only after payment", async () => {
+  const copierId = new mongoose.Types.ObjectId(), proId = new mongoose.Types.ObjectId(), sourceId = new mongoose.Types.ObjectId();
+  await User.collection.insertMany([
+    { _id: copierId, email: `${copierId}@example.com`, traderID: String(copierId), settlementOwed: mongoose.Types.Decimal128.fromString("0.000000") },
+    { _id: proId, email: `${proId}@example.com`, traderID: String(proId), proBalanceUnits: 0 },
+  ]);
+  await Trade.collection.insertOne({ _id: sourceId, userId: proId, tradeOrigin: "pro", pair: "BTCUSDT", status: "closed" });
+  const copy = await Trade.create({ userId: copierId, sourceTradeId: sourceId, tradeOrigin: "copy", exchangeConnectionId: new mongoose.Types.ObjectId(),
+    pair: "BTCUSDT", direction: "buy", quantity: "1", entryPrice: "100", entryFillPrice: "100", status: "filled", tp: "200", sl: "90" });
+  await processTradeClose(String(copy._id), "200", "tp");
+  assert.equal((await User.findById(copierId).lean())?.settlementOwed.toString(), "20.000000");
+  assert.equal((await Trade.findById(copy._id).lean())?.platformFee, "20.000000");
+  assert.equal(await Earning.countDocuments({ tradeId: copy._id }), 0);
+  const invoice = (await ensureSettlement(copierId))!;
+  const paymentHash = "f".repeat(64);
+  await verifySettlement(copierId, String(invoice._id), paymentHash, clientFor(chain(invoice, paymentHash)));
+  await verifySettlement(copierId, String(invoice._id), paymentHash, clientFor(chain(invoice, paymentHash)));
+  assert.equal((await User.findById(copierId).lean())?.settlementOwed.toString(), "0.000000");
+  assert.equal((await User.findById(proId).lean())?.proBalanceUnits, 10_000_000);
+  assert.equal((await Earning.findOne({ tradeId: copy._id }).lean())?.units, 10_000_000);
+  assert.equal(invoice.units - 10_000_000, 10_000_000);
+  const stored = (await Trade.findById(copy._id).lean())!;
+  for (const field of ["platformShare", "proTraderShare", "settlementBatchId", "settlementTransactionId", "proTraderCreditStatus"]) assert.equal(field in stored, false);
+  let response: any;
+  const res = { status() { return this; }, json(value: any) { response = value; return this; } };
+  await getProTradeCopiers({ user: proId, params: { tradeId: String(sourceId) } } as any, res as any);
+  assert.equal(response.copiers[0].proTraderShare, "10.000000");
+  assert.equal(response.copiers[0].proTraderCreditStatus, "credited");
+  assert.equal(response.totals.creditedProTraderShare, "10.000000");
+  await getProTrades({ user: proId, query: {} } as any, res as any);
+  assert.equal(response.trades[0].copyStats.settlementAmount, 20);
+  assert.equal(response.trades[0].copyStats.proTraderShare, 10);
+  assert.equal(response.trades[0].copyStats.creditedProTraderShare, 10);
+});
+
 test("threshold and fixed invoice protect later trade fees from being marked paid", async () => {
   const userId = new mongoose.Types.ObjectId();
   const id = new mongoose.Types.ObjectId();
-  await User.collection.insertOne({ _id: userId, email: "threshold@example.com", traderID: "threshold-test", settlementOwedUnits: 9_999_999 });
-  await Trade.collection.insertOne({ _id: id, userId, signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", platformFee: "9.999999", feeStatus: "pending" });
+  await User.collection.insertOne({ _id: userId, email: "threshold@example.com", traderID: "threshold-test", settlementOwed: mongoose.Types.Decimal128.fromString("9.999999") });
+  await Trade.collection.insertOne({ _id: id, userId, exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", platformFee: "9.999999", feeStatus: "pending" });
   assert.equal(await ensureSettlement(userId), null);
   await Trade.collection.updateOne({ _id: id }, { $set: { platformFee: "10.000000" } });
-  await User.updateOne({ _id: userId }, { $inc: { settlementOwedUnits: 1 } });
+  await User.updateOne({ _id: userId }, { $inc: { settlementOwed: mongoose.Types.Decimal128.fromString("0.000001") } });
   const invoice = await ensureSettlement(userId);
   assert.equal(invoice?.units, 10_000_000);
-  await Trade.collection.insertOne({ userId, signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", platformFee: "2.000000", feeStatus: "pending" });
+  await Trade.collection.insertOne({ userId, exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", platformFee: "2.000000", feeStatus: "pending" });
   assert.equal((await ensureSettlement(userId))?.units, 10_000_000);
   assert.equal(await Trade.countDocuments({ userId, feeStatus: "pending" }), 1);
 });
@@ -131,23 +167,23 @@ test("failed withdrawals refund the actual balance only once", async () => {
 
 test("trade close accrues settlement debt exactly once under concurrent requests", async () => {
   const userId = new mongoose.Types.ObjectId(), id = new mongoose.Types.ObjectId();
-  await User.collection.insertOne({ _id: userId, email: "close@example.com", traderID: "close-test", settlementOwedUnits: 0 });
-  await Trade.collection.insertOne({ _id: id, userId, pair: "BTCUSDT", direction: "buy", quantity: "1", entryPrice: "100", status: "filled", tradeOrigin: "copy", signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId() });
+  await User.collection.insertOne({ _id: userId, email: "close@example.com", traderID: "close-test", settlementOwed: mongoose.Types.Decimal128.fromString("0.000000") });
+  await Trade.collection.insertOne({ _id: id, userId, pair: "BTCUSDT", direction: "buy", quantity: "1", entryPrice: "100", status: "filled", tradeOrigin: "copy", exchangeConnectionId: new mongoose.Types.ObjectId() });
   await Promise.all([processTradeClose(String(id), "120", "tp"), processTradeClose(String(id), "120", "tp")]);
   await processTradeClose(String(id), "120", "tp");
-  assert.equal((await User.findById(userId).lean())?.settlementOwedUnits, 4_000_000);
+  assert.equal((await User.findById(userId).lean())?.settlementOwed?.toString(), "4.000000");
   assert.equal((await getProfitShareSummary(userId)).pendingAmount, "4.000000");
   assert.equal((await Trade.findById(id).lean())?.status, "closed");
-  assert.equal((await Trade.findById(id).lean())?.settlementInvoicePending, false);
+  assert.equal((await Trade.findById(id).lean())?.feeStatus, "pending");
 });
 
 test("recovering a cancelled manual close preserves its date and accrues copy debt once", async () => {
   const userId = new mongoose.Types.ObjectId(), id = new mongoose.Types.ObjectId();
   const closedAt = new Date("2026-11-27T16:00:38.049Z");
-  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), settlementOwedUnits: 0 });
+  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), settlementOwed: mongoose.Types.Decimal128.fromString("0.000000") });
   await Trade.collection.insertOne({ _id: id, userId, pair: "LINKUSDT", direction: "buy", quantity: "6",
     entryPrice: "9.044", entryFillPrice: "9.040", status: "cancelled", closedVia: "manual", closedAt,
-    tradeOrigin: "copy", signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId() });
+    tradeOrigin: "copy", exchangeConnectionId: new mongoose.Types.ObjectId() });
   await processTradeClose(String(id), "9.100", "manual");
   await processTradeClose(String(id), "9.100", "manual");
   const stored = await Trade.findById(id).lean();
@@ -157,7 +193,7 @@ test("recovering a cancelled manual close preserves its date and accrues copy de
   assert.equal(stored?.realizedPnl, "0.360000");
   assert.equal(stored?.tradeResult, "profit");
   assert.equal(stored?.platformFee, "0.072000");
-  assert.equal((await User.findById(userId).lean())?.settlementOwedUnits, 72000);
+  assert.equal((await User.findById(userId).lean())?.settlementOwed?.toString(), "0.072000");
 });
 
 test("manual closes classify actual profit, loss and breakeven for both trader types", async () => {
@@ -165,10 +201,10 @@ test("manual closes classify actual profit, loss and breakeven for both trader t
     for (const direction of ["buy", "sell"] as const) {
       for (const exit of ["99", "101", "103"]) {
         const userId = new mongoose.Types.ObjectId(), id = new mongoose.Types.ObjectId();
-        await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), settlementOwedUnits: 0 });
+        await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), settlementOwed: mongoose.Types.Decimal128.fromString("0.000000") });
         await Trade.collection.insertOne({ _id: id, userId, pair: "LINKUSDT", direction, quantity: "0.5",
           entryPrice: "100", entryFillPrice: "101", status: "filled", tradeOrigin,
-          signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId() });
+          exchangeConnectionId: new mongoose.Types.ObjectId() });
         const pnl = (Number(exit) - 101) * 0.5 * (direction === "buy" ? 1 : -1);
         const result = await processTradeClose(String(id), exit, "manual");
         assert.equal(result.realizedPnl, pnl.toFixed(6));
@@ -186,58 +222,54 @@ test("manual closes classify actual profit, loss and breakeven for both trader t
 
 test("a missing balance rolls back the trade close instead of losing the debt", async () => {
   const userId = new mongoose.Types.ObjectId(), id = new mongoose.Types.ObjectId();
-  await Trade.collection.insertOne({ _id: id, userId, pair: "BTCUSDT", direction: "buy", quantity: "1", entryPrice: "100", status: "filled", tradeOrigin: "copy", signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId() });
+  await Trade.collection.insertOne({ _id: id, userId, pair: "BTCUSDT", direction: "buy", quantity: "1", entryPrice: "100", status: "filled", tradeOrigin: "copy", exchangeConnectionId: new mongoose.Types.ObjectId() });
   await assert.rejects(processTradeClose(String(id), "120", "tp"), /balance unavailable/);
   assert.equal((await Trade.findById(id).lean())?.status, "filled");
-  assert.notEqual((await Trade.findById(id).lean())?.settlementInvoicePending, true);
+  assert.notEqual((await Trade.findById(id).lean())?.feeStatus, "pending");
 });
 
-test("failed invoice creation preserves the closed trade and retries only marked trades after a delay", async (t) => {
+test("failed invoice creation preserves pending fees and the worker retries them", async (t) => {
   const userId = new mongoose.Types.ObjectId(), id = new mongoose.Types.ObjectId();
-  await User.collection.insertOne({ _id: userId, email: "retry@example.com", traderID: "retry-test", role: "CopyTrader", settlementOwedUnits: 0 });
+  await User.collection.insertOne({ _id: userId, email: "retry@example.com", traderID: "retry-test", role: "CopyTrader", settlementOwed: mongoose.Types.Decimal128.fromString("0.000000") });
   // This legacy user has no balance. A background sweep must never visit it.
   await User.collection.insertOne({ email: "legacy@example.com", traderID: "legacy-test", role: "CopyTrader" });
-  await Trade.collection.insertOne({ _id: id, userId, pair: "BTCUSDT", direction: "buy", quantity: "1", entryPrice: "100", status: "filled", tradeOrigin: "copy", signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId() });
+  await Trade.collection.insertOne({ _id: id, userId, pair: "BTCUSDT", direction: "buy", quantity: "1", entryPrice: "100", status: "filled", tradeOrigin: "copy", exchangeConnectionId: new mongoose.Types.ObjectId() });
   const originalWallet = process.env.SYSTEM_WALLET_ADDRESS;
   t.after(() => { process.env.SYSTEM_WALLET_ADDRESS = originalWallet; });
   process.env.SYSTEM_WALLET_ADDRESS = "invalid";
   await processTradeClose(String(id), "160", "tp");
   assert.equal((await Trade.findById(id).lean())?.status, "closed");
-  assert.equal((await User.findById(userId).lean())?.settlementOwedUnits, 12_000_000);
+  assert.equal((await User.findById(userId).lean())?.settlementOwed?.toString(), "12.000000");
   const failed = (await Trade.findById(id).lean())!;
-  assert.equal(failed.settlementInvoicePending, true);
-  assert.match(failed.settlementError!, /SYSTEM_WALLET_ADDRESS/);
-  assert.ok(failed.settlementInvoiceRetryAt!.getTime() > Date.now());
+  assert.equal(failed.feeStatus, "pending");
+  assert.equal(await Transaction.countDocuments({ userId, type: "settlement" }), 0);
   await retrySettlementForUser(userId);
   await processTradeClose(String(id), "160", "tp");
-  assert.equal((await Trade.findById(id).lean())?.settlementInvoiceRetryAt?.getTime(), failed.settlementInvoiceRetryAt!.getTime());
   process.env.SYSTEM_WALLET_ADDRESS = wallet;
-  await Trade.updateOne({ _id: id }, { $set: { settlementInvoiceRetryAt: new Date(0) } });
   const noSweep = t.mock.method(User, "find", () => { throw new Error("Full user scan is forbidden"); });
   await runSettlementWorker();
   noSweep.mock.restore();
-  assert.equal((await Trade.findById(id).lean())?.settlementInvoicePending, false);
-  assert.equal((await Trade.findById(id).lean())?.settlementError, null);
+  assert.equal((await Trade.findById(id).lean())?.feeStatus, "processing");
   assert.equal(await Transaction.countDocuments({ userId, type: "settlement", status: "AWAITING_PAYMENT" }), 1);
   assert.equal(await Notification.countDocuments({ userId, kind: "settlement_due" }), 1);
-  assert.equal((await User.findById(userId).lean())?.settlementOwedUnits, 12_000_000);
+  assert.equal((await User.findById(userId).lean())?.settlementOwed?.toString(), "12.000000");
 });
 
-test("retrying an interrupted invoice check preserves a newer trade's pending marker", async (t) => {
+test("invoice recovery leaves later trade fees outside the fixed invoice", async (t) => {
   const userId = new mongoose.Types.ObjectId(), id = new mongoose.Types.ObjectId(), newerId = new mongoose.Types.ObjectId();
-  await User.collection.insertOne({ _id: userId, email: "recovery@example.com", traderID: "recovery-test", settlementOwedUnits: 12_000_000 });
-  await Trade.collection.insertOne({ _id: id, userId, signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", platformFee: "12.000000", feeStatus: "pending", settlementInvoicePending: true, settlementInvoiceRetryAt: new Date(0) });
+  await User.collection.insertOne({ _id: userId, email: "recovery@example.com", traderID: "recovery-test", settlementOwed: mongoose.Types.Decimal128.fromString("12.000000") });
+  await Trade.collection.insertOne({ _id: id, userId, exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", platformFee: "12.000000", feeStatus: "pending" });
   const updateNotification = Notification.updateOne.bind(Notification);
   const notificationMock = t.mock.method(Notification, "updateOne", async (...args: any[]) => {
-    if (args[2]?.upsert) await Trade.collection.insertOne({ _id: newerId, userId, signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", platformFee: "1.000000", feeStatus: "pending", settlementInvoicePending: true, settlementInvoiceRetryAt: new Date() });
+    if (args[2]?.upsert) await Trade.collection.insertOne({ _id: newerId, userId, exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", platformFee: "1.000000", feeStatus: "pending" });
     return (updateNotification as any)(...args);
   });
   await retrySettlementForUser(userId);
   notificationMock.mock.restore();
-  assert.equal((await Trade.findById(id).lean())?.settlementInvoicePending, false);
-  assert.equal((await Trade.findById(newerId).lean())?.settlementInvoicePending, true);
+  assert.equal((await Trade.findById(id).lean())?.feeStatus, "processing");
+  assert.equal((await Trade.findById(newerId).lean())?.feeStatus, "pending");
   await runSettlementWorker();
-  assert.equal((await Trade.findById(newerId).lean())?.settlementInvoicePending, false);
+  assert.equal((await Trade.findById(newerId).lean())?.feeStatus, "pending");
   assert.equal(await Transaction.countDocuments({ userId, type: "settlement", status: "AWAITING_PAYMENT" }), 1);
 });
 
@@ -263,14 +295,14 @@ test("threshold crossing sends email immediately and failed delivery retries wit
   for (const shouldFail of [true, false]) {
     fail = shouldFail;
     const userId = new mongoose.Types.ObjectId(), id = new mongoose.Types.ObjectId();
-    await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), settlementOwedUnits: 0 });
-    await Trade.collection.insertOne({ _id: id, userId, pair: "BTCUSDT", direction: "buy", quantity: "1", entryPrice: "100", status: "filled", tradeOrigin: "copy", signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId() });
+    await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), settlementOwed: mongoose.Types.Decimal128.fromString("0.000000") });
+    await Trade.collection.insertOne({ _id: id, userId, pair: "BTCUSDT", direction: "buy", quantity: "1", entryPrice: "100", status: "filled", tradeOrigin: "copy", exchangeConnectionId: new mongoose.Types.ObjectId() });
     const beforeAttempts = attempts;
     await processTradeClose(String(id), "160", "tp");
     assert.equal(attempts, beforeAttempts + 1);
     const invoice = (await Transaction.findOne({ userId, type: "settlement" }).lean())!;
     const notification = (await Notification.findOne({ settlementId: invoice._id, kind: "settlement_due" }).lean())!;
-    assert.equal((await Trade.findById(id).lean())?.settlementInvoicePending, false);
+    assert.equal((await Trade.findById(id).lean())?.feeStatus, "processing");
     if (shouldFail) {
       assert.equal(notification.emailSentAt, null);
       assert.ok(notification.emailLastError);
@@ -293,8 +325,8 @@ test("threshold crossing sends email immediately and failed delivery retries wit
 let sequence = 100;
 async function fixture() {
   const userId = new mongoose.Types.ObjectId(), tradeId = new mongoose.Types.ObjectId();
-  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), role: "CopyTrader", status: "active", settlementOwedUnits: 12_000_000 });
-  await Trade.collection.insertOne({ _id: tradeId, userId, signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", platformFee: "12.000000", feeStatus: "pending", proTraderCreditStatus: "waived" });
+  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), role: "CopyTrader", status: "active", settlementOwed: mongoose.Types.Decimal128.fromString("12.000000") });
+  await Trade.collection.insertOne({ _id: tradeId, userId, exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", platformFee: "12.000000", feeStatus: "pending" });
   const invoice = (await ensureSettlement(userId))!;
   const txHash = (++sequence).toString(16).padStart(64, "0");
   return { userId, tradeId, invoice, txHash };
@@ -309,16 +341,16 @@ function clientFor(result: ReturnType<typeof receipt>) {
   return (() => ({ post: async (path: string) => ({ data: path.endsWith("gettransactionbyid") ? result.tx : result.info }) })) as any;
 }
 
-test("paying a fixed invoice schedules a check for fees accrued after its creation", async () => {
+test("paying a fixed invoice leaves later fees pending for the worker", async () => {
   const { userId, invoice, txHash } = await fixture();
   const laterId = new mongoose.Types.ObjectId();
-  await Trade.collection.insertOne({ _id: laterId, userId, signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", platformFee: "10.000000", feeStatus: "pending", settlementInvoicePending: false });
-  await User.updateOne({ _id: userId }, { $inc: { settlementOwedUnits: 10_000_000 } });
+  await Trade.collection.insertOne({ _id: laterId, userId, exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", platformFee: "10.000000", feeStatus: "pending" });
+  await User.updateOne({ _id: userId }, { $inc: { settlementOwed: mongoose.Types.Decimal128.fromString("10.000000") } });
   await verifySettlement(userId, String(invoice._id), txHash, clientFor(chain(invoice, txHash)));
-  assert.equal((await Trade.findById(laterId).lean())?.settlementInvoicePending, true);
+  assert.equal((await Trade.findById(laterId).lean())?.feeStatus, "pending");
   await runSettlementWorker();
   assert.equal((await Transaction.findOne({ userId, type: "settlement", status: "AWAITING_PAYMENT" }).lean())?.units, 10_000_000);
-  assert.equal((await Trade.findById(laterId).lean())?.settlementInvoicePending, false);
+  assert.equal((await Trade.findById(laterId).lean())?.feeStatus, "processing");
 });
 
 test("two users racing for a memo-less hash: the first claim wins permanently", async () => {
@@ -339,8 +371,8 @@ test("two users racing for a memo-less hash: the first claim wins permanently", 
   release(); await winner;
   await assert.rejects(verifySettlement(second.userId, String(second.invoice._id), first.txHash, slow), /used/);
   assert.equal((await Transaction.findOne({ transactionHash: first.txHash }))?.status, "CONFIRMED");
-  assert.equal((await User.findById(second.userId))?.settlementOwedUnits, 12_000_000);
-  assert.equal((await User.findById(first.userId))?.settlementOwedUnits, 0);
+  assert.equal((await User.findById(second.userId))?.settlementOwed?.toString(), "12.000000");
+  assert.equal((await User.findById(first.userId))?.settlementOwed?.toString(), "0.000000");
   assert.equal((await getProfitShareSummary(first.userId)).settlementRequired, false);
   const record = (await Transaction.findOne({ transactionHash: first.txHash }).lean())!;
   await assert.rejects(Transaction.create({ ...record, _id: new mongoose.Types.ObjectId() }), /duplicate key/);
@@ -364,7 +396,7 @@ test("temporary API failure and missing solidified receipts release claims for r
     await assert.rejects(verifySettlement(f.userId, String(f.invoice._id), f.txHash, unavailable));
     const rejected = await Transaction.findOne({ transactionHash: f.txHash });
     assert.equal(rejected?.status, "REJECTED");
-    assert.equal(rejected?.retryable, true);
+    assert.ok(rejected?.lastError);
     await verifySettlement(f.userId, String(f.invoice._id), f.txHash, clientFor(chain(f.invoice, f.txHash)));
     assert.equal((await Transaction.findOne({ transactionHash: f.txHash }))?.status, "CONFIRMED");
   }
@@ -382,7 +414,7 @@ test("wrong recipient, token, failed transfer, insufficient amount and wrong mem
     await assert.rejects(verifySettlement(f.userId, String(f.invoice._id), f.txHash, clientFor(result)));
     assert.equal((await Transaction.findOne({ transactionHash: f.txHash }))?.status, "REJECTED");
     assert.equal((await Transaction.findById(f.invoice._id))?.status, "AWAITING_PAYMENT");
-    assert.equal((await User.findById(f.userId))?.settlementOwedUnits, f.invoice.units);
+    assert.equal((await User.findById(f.userId))?.settlementOwed?.toString(), (f.invoice.units / 1e6).toFixed(6));
     assert.equal((await Trade.findById(f.tradeId))?.feeStatus, "processing");
   }
 });
@@ -390,7 +422,7 @@ test("wrong recipient, token, failed transfer, insufficient amount and wrong mem
 test("balance or invoice fee mismatch rolls back the whole confirmation", async () => {
   for (const corrupt of ["balance", "owner", "amount"]) {
     const f = await fixture();
-    if (corrupt === "balance") await User.updateOne({ _id: f.userId }, { $set: { settlementOwedUnits: 0 } });
+    if (corrupt === "balance") await User.updateOne({ _id: f.userId }, { $set: { settlementOwed: mongoose.Types.Decimal128.fromString("0.000000") } });
     if (corrupt === "owner") await Trade.updateOne({ _id: f.tradeId }, { $set: { userId: new mongoose.Types.ObjectId() } });
     if (corrupt === "amount") await Trade.updateOne({ _id: f.tradeId }, { $set: { platformFee: "11.000000" } });
     await assert.rejects(verifySettlement(f.userId, String(f.invoice._id), f.txHash, clientFor(chain(f.invoice, f.txHash))), /balance|reconcile/);
@@ -425,7 +457,7 @@ test("a superseded claim cannot confirm or release its replacement", async () =>
   assert.equal(claim.claimToken, "replacement");
   assert.equal(claim.status, "PROCESSING");
   assert.equal((await Transaction.findById(f.invoice._id))?.status, "AWAITING_PAYMENT");
-  assert.equal((await User.findById(f.userId))?.settlementOwedUnits, f.invoice.units);
+  assert.equal((await User.findById(f.userId))?.settlementOwed?.toString(), (f.invoice.units / 1e6).toFixed(6));
 });
 
 test("database rejects assigning an invoiced trade fee to another invoice", async () => {
@@ -438,7 +470,7 @@ test("different hashes racing to settle one invoice debit its balance only once"
   const otherHash = (++sequence).toString(16).padStart(64, "0");
   const results = await Promise.allSettled([f.txHash, otherHash].map(value => verifySettlement(f.userId, String(f.invoice._id), value, clientFor(chain(f.invoice, value)))));
   assert.equal(results.filter(value => value.status === "fulfilled").length, 1);
-  assert.equal((await User.findById(f.userId))?.settlementOwedUnits, 0);
+  assert.equal((await User.findById(f.userId))?.settlementOwed?.toString(), "0.000000");
   assert.equal(await Transaction.countDocuments({ invoiceId: f.invoice._id, status: "CONFIRMED" }), 1);
   assert.equal(await Notification.countDocuments({ settlementId: f.invoice._id, kind: "settlement_paid" }), 1);
 });
@@ -488,7 +520,7 @@ test("automatic copy worker checks settlement independently immediately before e
   const subscriptionId = new mongoose.Types.ObjectId(), connectionId = new mongoose.Types.ObjectId();
   await User.collection.insertOne({ _id: proId, role: "ProTrader", status: "live", email: `${proId}@example.com`, traderID: String(proId) });
   const startedAt = new Date(Date.now() - 5000);
-  await Trade.collection.insertOne({ _id: sourceId, userId: proId, status: "filled", protectionStatus: "confirmed", createdAt: new Date(), pair: "BTCUSDT", tradeOrigin: "pro", signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId() });
+  await Trade.collection.insertOne({ _id: sourceId, userId: proId, status: "filled", protectionStatus: "confirmed", createdAt: new Date(), pair: "BTCUSDT", tradeOrigin: "pro", exchangeConnectionId: new mongoose.Types.ObjectId() });
   await CopySubscription.collection.insertOne({ _id: subscriptionId, copierId: f.userId, proTraderId: proId, exchangeConnectionId: connectionId, active: true, allocation: 100, startedAt });
   const job = await CopyExecution.create({ sourceTradeId: sourceId, subscriptionId, copierId: f.userId, exchangeConnectionId: connectionId, status: "queued", availableAt: new Date(0) });
   let executions = 0;

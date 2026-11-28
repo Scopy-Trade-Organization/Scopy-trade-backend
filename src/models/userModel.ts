@@ -86,12 +86,11 @@ const userSchema = new Schema(
       trim: true,
     },
     withdrawalAddressChangedAt: { type: Date, default: null },
-    // Unpaid copier settlement fees, in USDT micro-units.
-    settlementOwedUnits: {
-      type: Number,
-      default: 0,
-      min: 0,
-      validate: Number.isSafeInteger,
+    // Actual USDT amount, stored as an exact decimal (for example, 12.500000).
+    settlementOwed: {
+      type: Schema.Types.Decimal128,
+      default: "0",
+      validate: (value: { toString(): string }) => /^(0|[1-9]\d{0,9})(\.\d{1,6})?$/.test(value.toString()),
     },
     // Available pro-trader earnings after withdrawal reservations, in USDT micro-units.
     proBalanceUnits: {

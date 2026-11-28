@@ -7,6 +7,7 @@ import { TronWeb } from "tronweb";
 import User from "../models/userModel.js";
 import AuditLog from "../models/auditLogModel.js";
 import { Trade } from "../models/tradeModel.js";
+import { settlementShares } from "../helpers/settlement.js";
 import { usdtUnits } from "../helpers/usdt.js";
 
 export const MAINNET_USDT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
@@ -29,16 +30,15 @@ export function liveClient() {
 /** Only paid settlements can fund earnings. */
 export async function creditProEarning(tradeId: mongoose.Types.ObjectId): Promise<void> {
   await mongoose.connection.transaction(async session => {
-    const trade = await Trade.findOne({ _id: tradeId, feeStatus: "collected", proTraderCreditStatus: "pending" }).session(session).lean();
-    if (!trade?.sourceTradeId || !trade.settlementBatchId) return;
-    const settlement = await Transaction.findOne({ type: "settlement", _id: trade.settlementBatchId, status: "COMPLETED", tradeIds: trade._id }).session(session).lean();
+    const trade = await Trade.findOne({ _id: tradeId, feeStatus: "collected" }).session(session).lean();
+    if (!trade?.sourceTradeId || await Earning.exists({ tradeId }).session(session)) return;
+    const settlement = await Transaction.findOne({ type: "settlement", status: "COMPLETED", tradeIds: trade._id }).session(session).lean();
     if (!settlement) return;
     const source = await Trade.findOne({ _id: trade.sourceTradeId, tradeOrigin: "pro" }).session(session).lean();
     if (!source) throw new Error("Missing source pro trade.");
-    const units = usdtUnits(trade.proTraderShare || "0");
+    const units = usdtUnits(settlementShares(trade.platformFee).proTraderShare);
     await Earning.create([{ tradeId: trade._id, userId: source.userId, status: "COMPLETED", units, completedAt: new Date() }], { session });
     await adjustProBalance(source.userId, units, 0, session);
-    await Trade.updateOne({ _id: trade._id }, { $set: { proTraderCreditStatus: "credited", proTraderCreditedAt: new Date() } }, { session });
   }, { writeConcern: { w: "majority" }, readConcern: { level: "snapshot" } });
 }
 
@@ -252,7 +252,11 @@ export async function runProPayoutWorker() {
   if (working) return;
   working = true;
   try {
-    const credits = await Trade.find({ tradeOrigin: "copy", feeStatus: "collected", proTraderCreditStatus: "pending", ...(creditCursor ? { _id: { $gt: creditCursor } } : {}) }).sort({ _id: 1 }).limit(100).select("_id").lean();
+    const credits = await Trade.aggregate<{ _id: mongoose.Types.ObjectId }>([
+      { $match: { tradeOrigin: "copy", feeStatus: "collected", ...(creditCursor ? { _id: { $gt: creditCursor } } : {}) } },
+      { $lookup: { from: Earning.collection.name, localField: "_id", foreignField: "tradeId", as: "credit" } },
+      { $match: { "credit.0": { $exists: false } } }, { $sort: { _id: 1 } }, { $limit: 100 }, { $project: { _id: 1 } },
+    ]);
     for (const trade of credits) {
       try { await creditProEarning(trade._id); } catch { console.error("[Pro payouts] Credit requires retry", String(trade._id)); }
     }
@@ -270,6 +274,7 @@ export async function initializeProFinance() {
   // Unique indexes must exist before accepting requests, including production with autoIndex off.
   await Transaction.createIndexes();
   await Earning.createIndexes();
+  void runProPayoutWorker().catch(() => console.error("[Pro payouts] Worker unavailable"));
   const timer = setInterval(() => { void runProPayoutWorker().catch(() => console.error("[Pro payouts] Worker unavailable")); }, 15_000);
   timer.unref();
 }

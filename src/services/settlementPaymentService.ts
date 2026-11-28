@@ -6,6 +6,7 @@ import { TronWeb } from "tronweb";
 import { Trade } from "../models/tradeModel.js";
 import { Notification } from "../models/notificationModel.js";
 import User from "../models/userModel.js";
+import { settlementAmount } from "../helpers/settlement.js";
 import { usdtUnits, formatUsdt } from "../helpers/usdt.js";
 import { getProfitShareSummary } from "./profitSharingService.js";
 import {
@@ -51,7 +52,6 @@ export async function ensureSettlement(userId: mongoose.Types.ObjectId) {
           tradeOrigin: "copy",
           tradeResult: "profit",
           feeStatus: { $in: ["pending", "failed"] },
-          settlementBatchId: null,
         })
           .session(session)
           .lean();
@@ -83,15 +83,12 @@ export async function ensureSettlement(userId: mongoose.Types.ObjectId) {
         const assigned = await Trade.updateMany(
           {
             userId,
-            settlementBatchId: null,
             _id: { $in: trades.map((trade) => trade._id) },
             feeStatus: { $in: ["pending", "failed"] },
           },
           {
             $set: {
               feeStatus: "processing",
-              settlementBatchId: batchId,
-              settlementStartedAt: new Date(),
             },
           },
           { session },
@@ -303,7 +300,6 @@ export async function verifySettlement(
     status: "PROCESSING",
     claimToken,
     leaseUntil: new Date(Date.now() + 120_000),
-    retryable: false,
     lastError: "",
   };
   try {
@@ -349,8 +345,6 @@ export async function verifySettlement(
         {
           $set: {
             status: "CONFIRMED",
-            confirmedAt: new Date(),
-            retryable: false,
             lastError: "",
           },
         },
@@ -381,7 +375,6 @@ export async function verifySettlement(
         userId,
         tradeOrigin: "copy",
         tradeResult: "profit",
-        settlementBatchId: String(paid._id),
         feeStatus: "processing",
       })
         .session(session)
@@ -398,8 +391,8 @@ export async function verifySettlement(
         );
       }
       const updated = await User.updateOne(
-        { _id: userId, settlementOwedUnits: { $gte: paid.units } },
-        { $inc: { settlementOwedUnits: -paid.units } },
+        { _id: userId, settlementOwed: { $gte: settlementAmount(formatUsdt(paid.units)) } },
+        { $inc: { settlementOwed: mongoose.Types.Decimal128.fromString("-" + formatUsdt(paid.units)) } },
         { session },
       );
       if (updated.matchedCount !== 1)
@@ -410,40 +403,17 @@ export async function verifySettlement(
         {
           userId,
           _id: { $in: paid.tradeIds },
-          settlementBatchId: String(paid._id),
           feeStatus: "processing",
         },
         {
           $set: {
             feeStatus: "collected",
-            settlementTransactionId: hash,
-            settlementBlockchainTransactionId: hash,
-            settlementNetwork: "TRON",
-            settlementAddress: paid.address,
-            settlementCompletedAt: paid.completedAt,
           },
         },
         { session },
       );
       if (collected.modifiedCount !== trades.length)
         throw new SettlementVerificationError("Trade fee allocation changed.");
-      // Fees earned after this invoice was fixed need a fresh check once it is paid.
-      await Trade.updateMany(
-        {
-          userId,
-          tradeOrigin: "copy",
-          tradeResult: "profit",
-          feeStatus: { $in: ["pending", "failed"] },
-          settlementBatchId: null,
-        },
-        {
-          $set: {
-            settlementInvoicePending: true,
-            settlementInvoiceRetryAt: new Date(),
-          },
-        },
-        { session },
-      );
       // Copying access is derived from this balance and processing fees, not a separate flag.
       await Notification.create(
         [
@@ -465,8 +435,6 @@ export async function verifySettlement(
       {
         $set: {
           status: "REJECTED",
-          retryable:
-            !(error instanceof SettlementVerificationError) || error.retryable,
           lastError:
             error instanceof SettlementVerificationError
               ? error.message
@@ -669,67 +637,27 @@ export async function scanSettlementInvoice(
   }
 }
 
-/** Retry only marked trades; clear this snapshot so newer closes keep their marker. */
+/** Pending fees are the recovery queue; invoices own payment and retry details. */
 export async function retrySettlementForUser(userId: mongoose.Types.ObjectId) {
-  const trades = await Trade.find({
-    userId,
-    settlementInvoicePending: true,
-    settlementInvoiceRetryAt: { $lte: new Date() },
-  })
-    .select("_id")
-    .lean();
-  if (!trades.length) return;
-  const key = {
-    _id: { $in: trades.map((trade) => trade._id) },
-    settlementInvoicePending: true,
-  };
-  try {
-    await ensureSettlement(userId);
-    await Trade.updateMany(key, {
-      $set: {
-        settlementInvoicePending: false,
-        settlementInvoiceRetryAt: null,
-        settlementError: null,
-      },
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    await Trade.updateMany(key, {
-      $set: {
-        settlementInvoiceRetryAt: new Date(Date.now() + RECOVERY_INTERVAL_MS),
-        settlementError: message,
-      },
-    });
-    console.error(
-      "[Settlement] Invoice requires retry",
-      String(userId),
-      message,
-    );
+  try { await ensureSettlement(userId); }
+  catch (error) {
+    console.error("[Settlement] Invoice requires retry", String(userId), error instanceof Error ? error.message : "Unknown error");
   }
 }
 
 let running = false;
+let invoiceCursor: mongoose.Types.ObjectId | undefined;
 export async function runSettlementWorker() {
   if (running) return;
   running = true;
   try {
-    const trades = await Trade.find({
-      settlementInvoicePending: true,
-      settlementInvoiceRetryAt: { $lte: new Date() },
-    })
-      .sort({ settlementInvoiceRetryAt: 1 })
-      .limit(100)
-      .select("userId")
-      .lean();
-    const userIds = new Map(
-      trades.map((trade) => [String(trade.userId), trade.userId]),
-    );
-    for (const userId of userIds.values()) {
-      await retrySettlementForUser(userId);
-    }
-  } finally {
-    running = false;
-  }
+    const users = await Trade.aggregate<{ _id: mongoose.Types.ObjectId }>([
+      { $match: { tradeOrigin: "copy", feeStatus: { $in: ["pending", "failed"] }, ...(invoiceCursor ? { userId: { $gt: invoiceCursor } } : {}) } },
+      { $group: { _id: "$userId" } }, { $sort: { _id: 1 } }, { $limit: 100 },
+    ]);
+    for (const user of users) await retrySettlementForUser(user._id);
+    invoiceCursor = users.length === 100 ? users[users.length - 1]!._id : undefined;
+  } finally { running = false; }
 }
 
 async function verifyPendingSettlements() {

@@ -23,7 +23,7 @@ export const SUPPORTED_TRADE_EXCHANGES: ExchangeId[] = ["bybit", "okx", "bitget"
 // Maximum percentage of available balance at risk per trade.
 export const MAX_RISK_PERCENT = 0.02;
 
-// Maximum allowed deviation between signal entry price and current market price.
+// Maximum allowed deviation between trade entry price and current market price.
 export const DEFAULT_MAX_ENTRY_DEVIATION = 0.02;
 
 // ─── Platform Fees ──────────────────────────────────────────────────────────

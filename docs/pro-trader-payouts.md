@@ -6,8 +6,8 @@ the same page on its Withdrawals tab.
 ## Accounting
 
 For 100 USDT of profitable copied trades, the copier keeps 80 USDT, the pro earns
-10 USDT, and the platform receives 10 USDT. Amounts use integer USDT micro-units:
-1 USDT is 1,000,000 units.
+10 USDT, and the platform receives 10 USDT. Payout reservations use integer USDT micro-units:
+1 USDT is 1,000,000 units. Copier debt uses Decimal128 USDT amounts.
 
 Pro-trader credits use the dedicated `Earning` model and `earnings` collection,
 with a unique trade ID. Withdrawals and settlements use `Transaction` with type
@@ -16,7 +16,7 @@ collected. Each pro earning is credited once to `User.proBalanceUnits` in the
 same database transaction as its earning record. Pending fees are not available
 to withdraw. The worker retries interrupted pro credits.
 
-Copier debt is stored separately in `User.settlementOwedUnits`. New users start
+Copier debt is stored separately in `User.settlementOwed`. New users start
 with zero debt and zero available earnings. See
 [settlement setup](settlement-payments-setup.md) for incoming payments.
 

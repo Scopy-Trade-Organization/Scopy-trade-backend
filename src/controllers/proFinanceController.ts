@@ -1,3 +1,4 @@
+import { settlementShares } from "../helpers/settlement.js";
 import { quoteWithdrawalFee } from "../services/withdrawalFeeService.js";
 import { Earning } from "../models/earningModel.js";
 import { Transaction } from "../models/transactionModel.js";
@@ -429,10 +430,7 @@ export const getEarnings = handler(async (req, res) => {
               closedAt: 1,
               realizedPnl: 1,
               platformFee: 1,
-              platformShare: 1,
-              proTraderShare: 1,
               feeStatus: 1,
-              proTraderCreditStatus: 1,
               sourceTradeId: 1,
               earning: { $arrayElemAt: ["$earning", 0] },
             },
@@ -443,7 +441,7 @@ export const getEarnings = handler(async (req, res) => {
   ]);
   res.json({
     success: true,
-    rows: result?.rows || [],
+    rows: (result?.rows || []).map((row: any) => ({ ...row, ...settlementShares(row.platformFee), proTraderCreditStatus: row.earning ? "credited" : "pending" })),
     page: current,
     pages: Math.max(1, Math.ceil((result?.count[0]?.total || 0) / limit)),
   });

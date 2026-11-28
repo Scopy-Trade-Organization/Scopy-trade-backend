@@ -31,7 +31,7 @@ before(async () => {
 after(async () => { await new Promise(resolve => setImmediate(resolve)); await mongoose.disconnect(); await database?.stop(); });
 async function fixture(balance = "50") {
   const userId = new mongoose.Types.ObjectId();
-  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), status: "live", settlementOwedUnits: 0 });
+  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), status: "live", settlementOwed: mongoose.Types.Decimal128.fromString("0.000000") });
   const encrypted = encryptCredentials("bybit", { apiKey: "test-key", apiSecret: "test-secret" });
   const connection = await ExchangeConnection.create({ userId, exchange: "bybit", encryptedApiKey: encrypted.apiKey, encryptedApiSecret: encrypted.apiSecret });
   let entries = 0, checks = 0, configured = false, submitted: any;
@@ -52,6 +52,31 @@ async function fixture(balance = "50") {
   const body = { exchangeConnectionId: String(connection._id), pair: "BTCUSDT", entry: "64755.1", sl: "64949.3", tp: "64000", direction: "sell" };
   return { userId, connection, body, dependencies, entries: () => entries, checks: () => checks, submitted: () => submitted };
 }
+
+test("pro execution, preview and copying use the source trade directly and retain notes", async () => {
+  const pro = await fixture("50"), copier = await fixture("1000");
+  const opened = await executeTrade(pro.userId, { ...pro.body, notes: "Source trade rationale" }, true, pro.dependencies);
+  assert.equal(opened.status, 201);
+  const source = (await Trade.findById(opened.body.trade._id).lean())!;
+  assert.equal(source.notes, "Source trade rationale");
+  assert.equal("signalId" in source, false);
+  const body = { sourceTradeId: String(source._id), exchangeConnectionId: String(copier.connection._id) };
+  let preview: any, previewStatus = 200;
+  await previewTradeWithDependencies({ user: copier.userId, body } as any, {
+    status(value: number) { previewStatus = value; return this; }, json(value: any) { preview = value; return this; },
+  } as any, copier.dependencies);
+  assert.equal(previewStatus, 200, JSON.stringify(preview));
+  assert.equal(preview.preview.entryPrice, source.entryPrice);
+  const copied = await executeTrade(copier.userId, body, false, copier.dependencies);
+  assert.equal(copied.status, 201, JSON.stringify(copied.body));
+  const storedCopy = (await Trade.findById(copied.body.trade._id).lean())!;
+  assert.equal(String(storedCopy.sourceTradeId), String(source._id));
+  assert.equal(storedCopy.notes, source.notes);
+  assert.equal(storedCopy.tp, source.tp);
+  assert.equal(storedCopy.sl, source.sl);
+  assert.ok(new D(storedCopy.quantity).gt(source.quantity));
+  assert.equal(await mongoose.connection.db!.collection("signals").countDocuments(), 0);
+});
 
 test("LINKUSDT pro payload opens a protected Bitget UTA trade through the real execution pipeline", async t => {
   // Public LINK instrument/tier fields verified against Bitget on 2026-11-25.

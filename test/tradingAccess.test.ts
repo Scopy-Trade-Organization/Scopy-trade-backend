@@ -45,7 +45,7 @@ after(async () => {
 });
 async function user(role: "ProTrader" | "CopyTrader", status?: string) {
   const _id = new mongoose.Types.ObjectId();
-  await User.collection.insertOne({ _id, email: `${_id}@example.com`, firstName: "Test", lastName: "Trader", traderID: String(_id), role, ...(status ? { status } : {}), sessionVersion: 0, settlementOwedUnits: 0 });
+  await User.collection.insertOne({ _id, email: `${_id}@example.com`, firstName: "Test", lastName: "Trader", traderID: String(_id), role, ...(status ? { status } : {}), sessionVersion: 0, settlementOwed: mongoose.Types.Decimal128.fromString("0.000000") });
   return { _id, cookie: `user_token=${signAccessToken(String(_id), "user", 0)}` };
 }
 function request(path: string, cookie: string, method = "POST") {
@@ -87,7 +87,7 @@ test("active copy traders can discover active and live pro traders", async () =>
 
 test("legacy accounts can subscribe without allocation and restart the same subscription", async () => {
   const pro = await user("ProTrader", "active"), copier = await user("CopyTrader", "active");
-  await User.collection.updateOne({ _id: copier._id }, { $unset: { settlementOwedUnits: 1 } });
+  await User.collection.updateOne({ _id: copier._id }, { $unset: { settlementOwed: mongoose.Types.Decimal128.fromString("0.000001") } });
   const connection = await ExchangeConnection.create({ userId: copier._id, exchange: "bybit" });
   const subscribe = (body: unknown = { exchangeConnectionId: connection._id }) => fetch(`${baseUrl}/copy/traders/${pro._id}/copy`, {
     method: "POST", headers: { Cookie: copier.cookie, "Content-Type": "application/json" }, body: JSON.stringify(body),
@@ -96,7 +96,7 @@ test("legacy accounts can subscribe without allocation and restart the same subs
   const result = await response.json();
   assert.equal(response.status, 201, JSON.stringify(result));
   assert.equal(result.subscription.allocation, undefined);
-  assert.equal((await User.findById(copier._id).lean())?.settlementOwedUnits, undefined);
+  assert.equal((await User.findById(copier._id).lean())?.settlementOwed?.toString(), undefined);
   assert.equal((await getProfitShareSummary(copier._id)).pendingAmount, "0.000000");
   assert.equal((await subscribe()).status, 409);
   assert.equal((await request(`/copy/traders/${pro._id}/copy`, copier.cookie, "DELETE")).status, 200);
@@ -133,7 +133,7 @@ test("pending pro entries can be copied before filling, while protection under r
       const sourceId = new mongoose.Types.ObjectId(), connectionId = new mongoose.Types.ObjectId();
       const subscription = await CopySubscription.create({ copierId: copier._id, proTraderId: pro._id,
         exchangeConnectionId: connectionId, startedAt: new Date(Date.now() - 5000) });
-      await Trade.collection.insertOne({ _id: sourceId, userId: pro._id, signalId: new mongoose.Types.ObjectId(),
+      await Trade.collection.insertOne({ _id: sourceId, userId: pro._id,
         exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "pro", pair: "LINKUSDT", status,
         protectionStatus: "confirmed", createdAt: new Date() });
       await enqueueAutomaticCopies(String(sourceId));
@@ -165,7 +165,7 @@ test("source protection recovery resumes a queued copy; persistent review has bo
     const sourceId = new mongoose.Types.ObjectId(), connectionId = new mongoose.Types.ObjectId();
     const subscription = await CopySubscription.create({ copierId: copier._id, proTraderId: pro._id,
       exchangeConnectionId: connectionId, startedAt: new Date(Date.now() - 5000) });
-    await Trade.collection.insertOne({ _id: sourceId, userId: pro._id, signalId: new mongoose.Types.ObjectId(),
+    await Trade.collection.insertOne({ _id: sourceId, userId: pro._id,
       exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "pro", pair: "LINKUSDT", status: "pending",
       protectionStatus: "confirmed", createdAt: new Date() });
     await enqueueAutomaticCopies(String(sourceId));
@@ -205,7 +205,7 @@ test("closed sources and failed protection are never executed after a protection
     const sourceId = new mongoose.Types.ObjectId(), connectionId = new mongoose.Types.ObjectId();
     const subscription = await CopySubscription.create({ copierId: copier._id, proTraderId: pro._id,
       exchangeConnectionId: connectionId, startedAt: new Date(Date.now() - 5000) });
-    await Trade.collection.insertOne({ _id: sourceId, userId: pro._id, signalId: new mongoose.Types.ObjectId(),
+    await Trade.collection.insertOne({ _id: sourceId, userId: pro._id,
       exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "pro", pair: "LINKUSDT", status: "pending",
       protectionStatus: "confirmed", createdAt: new Date() });
     await enqueueAutomaticCopies(String(sourceId));
@@ -229,17 +229,17 @@ test("closed sources and failed protection are never executed after a protection
 
 test("settlement debt permits subscriptions while remaining due for trade execution", async () => {
   const pro = await user("ProTrader", "active"), copier = await user("CopyTrader", "active");
-  await User.collection.updateOne({ _id: copier._id }, { $unset: { settlementOwedUnits: 1 } });
+  await User.collection.updateOne({ _id: copier._id }, { $unset: { settlementOwed: mongoose.Types.Decimal128.fromString("0.000001") } });
   await Trade.collection.insertMany(["pending", "processing", "failed", "collected", "waived"].map(feeStatus => ({
     userId: copier._id, tradeOrigin: "copy", tradeResult: "profit", feeStatus, platformFee: "4.000000",
-    signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId(),
+    exchangeConnectionId: new mongoose.Types.ObjectId(),
   })));
   const summaries = await Promise.all([getProfitShareSummary(copier._id), getProfitShareSummary(copier._id)]);
   for (const summary of summaries) {
     assert.equal(summary.pendingAmount, "12.000000");
     assert.equal(summary.settlementRequired, true);
   }
-  assert.equal((await User.findById(copier._id).lean())?.settlementOwedUnits, 12_000_000);
+  assert.equal((await User.findById(copier._id).lean())?.settlementOwed?.toString(), "12.000000");
   const connection = await ExchangeConnection.create({ userId: copier._id, exchange: "bybit", balanceUsdt: 0 });
   const response = await fetch(`${baseUrl}/copy/traders/${pro._id}/copy`, {
     method: "POST", headers: { Cookie: copier.cookie, "Content-Type": "application/json" },
@@ -248,7 +248,7 @@ test("settlement debt permits subscriptions while remaining due for trade execut
   assert.equal(response.status, 201);
   assert.equal(await CopySubscription.countDocuments({ copierId: copier._id }), 1);
   const sourceId = new mongoose.Types.ObjectId();
-  await Trade.collection.insertOne({ _id: sourceId, userId: pro._id, signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "pro", status: "filled", protectionStatus: "confirmed", pair: "BTCUSDT", createdAt: new Date(Date.now() + 1000) });
+  await Trade.collection.insertOne({ _id: sourceId, userId: pro._id, exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "pro", status: "filled", protectionStatus: "confirmed", pair: "BTCUSDT", createdAt: new Date(Date.now() + 1000) });
   await enqueueAutomaticCopies(String(sourceId));
   let executions = 0;
   await drainCopyQueue({ executeTrade: async () => { executions++; return { status: 201, body: {} }; } });
@@ -256,9 +256,9 @@ test("settlement debt permits subscriptions while remaining due for trade execut
   const job = await CopyExecution.findOne({ sourceTradeId: sourceId, copierId: copier._id }).lean();
   assert.equal(job?.status, "failed");
   assert.match(job?.reason ?? "", /Settle your outstanding profit share/);
-  await User.updateOne({ _id: copier._id }, { $set: { settlementOwedUnits: 99_000_000 } });
+  await User.updateOne({ _id: copier._id }, { $set: { settlementOwed: mongoose.Types.Decimal128.fromString("99.000000") } });
   assert.equal((await getProfitShareSummary(copier._id)).pendingAmount, "99.000000");
-  await User.collection.updateOne({ _id: copier._id }, { $set: { settlementOwedUnits: -1 } });
+  await User.collection.updateOne({ _id: copier._id }, { $set: { settlementOwed: mongoose.Types.Decimal128.fromString("-0.000001") } });
   await assert.rejects(getProfitShareSummary(copier._id), /Settlement balance unavailable/);
 });
 
@@ -267,7 +267,7 @@ test("automatic copying accepts active and live accounts using normal account av
     const copier = await user("CopyTrader", "live"), pro = await user("ProTrader", "live");
     const sourceId = new mongoose.Types.ObjectId(), connectionId = new mongoose.Types.ObjectId();
     const subscription = await CopySubscription.create({ copierId: copier._id, proTraderId: pro._id, exchangeConnectionId: connectionId, startedAt: new Date(Date.now() - 5000) });
-    await Trade.collection.insertOne({ _id: sourceId, userId: pro._id, signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId(), status: "filled", protectionStatus: "confirmed", createdAt: new Date(), pair: "BTCUSDT", tradeOrigin: "pro" });
+    await Trade.collection.insertOne({ _id: sourceId, userId: pro._id, exchangeConnectionId: new mongoose.Types.ObjectId(), status: "filled", protectionStatus: "confirmed", createdAt: new Date(), pair: "BTCUSDT", tradeOrigin: "pro" });
     await enqueueAutomaticCopies(String(sourceId));
     await User.updateOne({ _id: copier._id }, { $set: { status: copierStatus } });
     await User.updateOne({ _id: pro._id }, { $set: { status: proStatus } });

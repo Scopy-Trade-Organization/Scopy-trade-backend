@@ -110,7 +110,7 @@ export const getTrades = async (req: Request, res: Response) => {
               profitable: { $sum: { $cond: [{ $eq: ["$tradeResult", "profit"] }, 1, 0] } },
               copierRealizedPnl: { $sum: { $convert: { input: "$realizedPnl", to: "double", onError: 0, onNull: 0 } } },
               settlementAmount: { $sum: { $convert: { input: "$platformFee", to: "double", onError: 0, onNull: 0 } } },
-              proTraderShare: { $sum: { $convert: { input: "$proTraderShare", to: "double", onError: 0, onNull: 0 } } },
+              proTraderShare: { $sum: { $toDouble: { $divide: [{ $floor: { $multiply: [{ $convert: { input: "$platformFee", to: "decimal", onError: 0, onNull: 0 } }, 500000] } }, 1000000] } } },
             },
           },
         ])

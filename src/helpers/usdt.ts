@@ -1,4 +1,4 @@
-/** USDT is stored as integer micro-units, never floating-point balances. */
+/** Exact integer micro-units for blockchain amounts and payout reservations. */
 export function usdtUnits(value: unknown): number {
   if (typeof value !== "string" || !/^(0|[1-9]\d{0,9})(\.\d{1,6})?$/.test(value)) {
     throw new Error("Enter a USDT amount with at most 6 decimal places.");

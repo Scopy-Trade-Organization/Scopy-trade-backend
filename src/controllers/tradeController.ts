@@ -4,7 +4,6 @@ import { executeTrade } from "../services/tradeExecutionService.js";
 import { triggerAutomaticCopies } from "../services/automaticCopyService.js";
 import { Request, Response } from "express";
 import mongoose from "mongoose";
-import { Signal } from "../models/signalModel.js";
 import { Trade } from "../models/tradeModel.js";
 import { ExchangeConnection } from "../models/exchangeConnectionModel.js";
 import {
@@ -154,7 +153,6 @@ export async function getUserTrades(req: Request, res: Response) {
 
     const [trades, total] = await Promise.all([
       Trade.find(filter)
-        .populate("signalId", "pair direction entry tp sl trader")
         .populate("exchangeConnectionId", "exchange label")
         .populate({
           path: "sourceTradeId",
@@ -197,7 +195,6 @@ export async function getTradeById(req: Request, res: Response) {
     }
 
     const trade = await Trade.findOne({ _id: tradeId, userId })
-      .populate("signalId", "pair direction entry tp sl notes trader")
       .populate("exchangeConnectionId", "exchange label")
       .lean();
 
@@ -232,7 +229,7 @@ export async function getTradeById(req: Request, res: Response) {
 
 /**
  * Heuristically determines a trade result by comparing the actual fill price
- * against the TP and SL targets from the signal.
+ * against the TP and SL targets from the parameters.
  *
  * A production system would compare against the actual OCO arm that was
  * triggered. This is a reasonable approximation when only the fill price
@@ -274,7 +271,7 @@ function resolveTradeResult(
 
 /**
  * POST /trades/preview
- * Calculates position sizing and risk metrics for a signal WITHOUT placing an order.
+ * Calculates position sizing and risk metrics for a parameters WITHOUT placing an order.
  * Returns the preview so the frontend can display lot size, risk, and reward before user confirms.
  */
 export async function previewTrade(req: Request, res: Response) {
@@ -317,33 +314,14 @@ export async function previewTradeWithDependencies(req: Request, res: Response, 
       });
     }
 
-    const template = await Signal.findById(sourceTrade.signalId).lean();
-    const signal = template
-      ? {
-          ...template,
-          pair: sourceTrade.pair,
-          direction: sourceTrade.direction,
-          entry: sourceTrade.entryFillPrice ?? sourceTrade.entryPrice,
-          tp: sourceTrade.tp,
-          sl: sourceTrade.sl,
-        }
-      : null;
-    if (!signal) {
-      return res.status(404).json({ success: false, message: "Signal not found." });
-    }
-    if (signal.status !== "active") {
-      return res.status(409).json({
-        success: false,
-        message: "This signal is no longer active.",
-      });
-    }
+    const parameters = { pair: sourceTrade.pair, direction: sourceTrade.direction, entry: sourceTrade.entryFillPrice || sourceTrade.entryPrice, tp: sourceTrade.tp, sl: sourceTrade.sl };
 
     // Pair validation
-    const normalizedPair = signal.pair.toUpperCase().replace(/[/-]/g, "");
+    const normalizedPair = parameters.pair.toUpperCase().replace(/[/-]/g, "");
     if (!SUPPORTED_PAIRS.includes(normalizedPair as any)) {
       return res.status(422).json({
         success: false,
-        message: `Trading pair "${signal.pair}" is not currently supported. Supported: ${SUPPORTED_PAIRS.join(", ")}`,
+        message: `Trading pair "${parameters.pair}" is not currently supported. Supported: ${SUPPORTED_PAIRS.join(", ")}`,
       });
     }
 
@@ -382,24 +360,24 @@ export async function previewTradeWithDependencies(req: Request, res: Response, 
     if (await Trade.exists({ exchangeConnectionId, pair: normalizedPair, status: { $in: ["pending", "filled"] } })) {
       return res.status(409).json({ success: false, code: "EXISTING_EXPOSURE", message: "An active trade already exists for this symbol on the connected account." });
     }
-    const { sizing, context, currentMarketPrice, signalPricesRebased: previewRebased, deviation, maxDeviation } =
-      await planTrade(connection.exchange as ExchangeId, rawCreds, signal, dependencies);
+    const { sizing, context, currentMarketPrice, tradePricesRebased: previewRebased, deviation, maxDeviation } =
+      await planTrade(connection.exchange as ExchangeId, rawCreds, parameters, dependencies);
     const profit = new D(sizing.takeProfitPrice).minus(sizing.entryPrice).abs().mul(sizing.positionQuantity)
       .minus(sizing.estimatedOpeningFee).minus(new D(sizing.takeProfitPrice).mul(sizing.positionQuantity).mul(sizing.takerFeeRate));
 
     return res.status(200).json({
       success: true,
       preview: {
-        pair: signal.pair,
-        direction: signal.direction,
+        pair: parameters.pair,
+        direction: parameters.direction,
         exchange: connection.exchange,
         entryPrice: sizing.entryPrice,
         stopLoss: sizing.stopLossPrice,
         takeProfit: sizing.takeProfitPrice,
-        originalSignalPrices: previewRebased
-          ? { entry: signal.entry, stopLoss: signal.sl, takeProfit: signal.tp }
+        originalTradePrices: previewRebased
+          ? { entry: parameters.entry, stopLoss: parameters.sl, takeProfit: parameters.tp }
           : null,
-        signalPricesRebased: previewRebased,
+        tradePricesRebased: previewRebased,
         exchangeMode: getExchangeMode(),
         currentMarketPrice,
         balance: sizing.availableBalance,

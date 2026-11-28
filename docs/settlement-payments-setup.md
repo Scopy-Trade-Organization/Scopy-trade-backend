@@ -24,8 +24,7 @@ Pro-trader earnings have their own schema in `src/models/earningModel.ts` and
 collection `earnings`, with one unique earning per trade. Transaction `type` is
 `withdrawal` or `settlement`. Amounts use integer USDT micro-units (`units`):
 1 USDT is 1,000,000 units. There are no discriminators or demo finance modes.
-The user model stores the total unpaid amount in `settlementOwedUnits` (the same
-micro-unit format). Trade close adds fees and confirmed payment subtracts the
+The user model stores the total unpaid amount in `settlementOwed` (a Decimal128 USDT amount, such as `12.500000`). Trade close adds fees and confirmed payment subtracts the
 invoice amount, each in the same database transaction as the related records.
 Summary requests read this stored balance directly. New users start with zero owed.
 
@@ -193,7 +192,7 @@ Main endpoints:
 
 These use normal authentication and existing CSRF protection for writes. The old
 settlement approval route only returns the invoice; it cannot withdraw money.
-The old `/api/temporary/withdraw-usdt` route returns HTTP 410.
+The obsolete temporary simulator routes have been removed.
 
 The automatic scanner checks up to 20 invoices per run and five pages of 200
 transfers per invoice, persisting each fully processed page's fingerprint and

@@ -7,7 +7,6 @@ import { processTradeClose } from "./profitSharingService.js";
 import { unfilledTradeFilter } from "./tradeFillService.js";
 import { randomUUID } from "crypto";
 import mongoose from "mongoose";
-import { Signal } from "../models/signalModel.js";
 import { Trade } from "../models/tradeModel.js";
 import { ExchangeConnection } from "../models/exchangeConnectionModel.js";
 import {
@@ -78,9 +77,8 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
       });
     }
 
-    // ── 2. Fetch & validate the signal ───────────────────────────────────────
-    let signal: any;
-    let signalId: mongoose.Types.ObjectId;
+    // ── 2. Fetch & validate the parameters ───────────────────────────────────────
+    let parameters: { pair: string; direction: "buy" | "sell"; entry: string; tp: string; sl: string; notes?: string };
 
     if (isProTrade) {
       if (!pair || !tp || !sl || !direction || !entry) {
@@ -96,16 +94,7 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
         });
       }
 
-      signal = new Signal({
-        pair,
-        tp,
-        sl,
-        entry,
-        direction,
-        notes,
-        trader: userId,
-      });
-      signalId = signal._id;
+      parameters = { pair, tp: String(tp), sl: String(sl), entry: String(entry), direction, ...(notes ? { notes: String(notes) } : {}) };
     } else {
       const sourceTrade = await Trade.findOne({
         _id: sourceTradeId,
@@ -121,18 +110,7 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
         });
       }
 
-      signalId = sourceTrade.signalId;
-      const template = await Signal.findById(signalId).lean();
-      signal = template
-        ? {
-            ...template,
-            pair: sourceTrade.pair,
-            direction: sourceTrade.direction,
-            entry: sourceTrade.entryFillPrice ?? sourceTrade.entryPrice,
-            tp: sourceTrade.tp,
-            sl: sourceTrade.sl,
-          }
-        : null;
+      parameters = { pair: sourceTrade.pair, direction: sourceTrade.direction, entry: sourceTrade.entryFillPrice || sourceTrade.entryPrice, tp: sourceTrade.tp, sl: sourceTrade.sl, ...(sourceTrade.notes ? { notes: sourceTrade.notes } : {}) };
     }
 
     if (!isProTrade) {
@@ -147,25 +125,12 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
       }
     }
 
-    if (!signal) {
-      return tradeOutcome(404, {
-        success: false,
-        message: "The pro trade execution template was not found.",
-      });
-    }
-    if (!isProTrade && signal.status !== "active") {
-      return tradeOutcome(409, {
-        success: false,
-        message: "This pro trade is no longer active and cannot be copied.",
-      });
-    }
-
     // ── 2b. Validate trading pair is supported ───────────────────────────────
-    const normalizedPair = signal.pair.toUpperCase().replace(/[/-]/g, "");
+    const normalizedPair = parameters.pair.toUpperCase().replace(/[/-]/g, "");
     if (!SUPPORTED_PAIRS.includes(normalizedPair as any)) {
       return tradeOutcome(422, {
         success: false,
-        message: `Trading pair "${signal.pair}" is not currently supported. Supported pairs: ${SUPPORTED_PAIRS.join(", ")}`,
+        message: `Trading pair "${parameters.pair}" is not currently supported. Supported pairs: ${SUPPORTED_PAIRS.join(", ")}`,
       });
     }
 
@@ -205,7 +170,7 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
     if (activePairTrade) {
       return tradeOutcome(409, {
         success: false,
-        message: `An active ${signal.pair} trade already exists on this exchange connection. Close or cancel it before opening another ${signal.pair} trade.`,
+        message: `An active ${parameters.pair} trade already exists on this exchange connection. Close or cancel it before opening another ${parameters.pair} trade.`,
         trade: { _id: activePairTrade._id, status: activePairTrade.status },
       });
     }
@@ -247,7 +212,7 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
 
     const exchange = connection.exchange as ExchangeId;
     if (exchange === "bitget") await prepareBitgetPair(rawCreds, normalizedPair);
-    const { sizing, context, signalPricesRebased: rebaseForTestnet } = await planTrade(exchange, rawCreds, signal, dependencies);
+    const { sizing, context, tradePricesRebased: rebaseForTestnet } = await planTrade(exchange, rawCreds, parameters, dependencies);
     await (dependencies.configureLeverage ?? configureLeverage)(exchange, rawCreds, context, sizing);
     const availableAtSubmission = await (dependencies.refreshAvailableFuturesBalance ?? refreshAvailableFuturesBalance)(exchange, rawCreds, context);
     if (new D(sizing.estimatedRiskAmount).gt(new D(availableAtSubmission).mul("0.02")) || new D(sizing.initialMargin).plus(sizing.marginReserve).gt(availableAtSubmission)) {
@@ -259,16 +224,15 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
       return tradeOutcome(402, { success: false, code: "PROFIT_SHARE_DUE", message: "Settle your outstanding profit share in your dashboard before copying another trade." });
     }
     const exchangeClientOrderId = `sc${randomUUID().replace(/-/g, "").slice(0, 24)}`;
-    if (isProTrade) await signal.save();
     // Save the client ID before the network call. A lost response is reconciled, never blindly retried.
-    attempt = await Trade.create({ userId, pair: normalizedPair, direction: signal.direction,
-      tp: sizing.takeProfitPrice, sl: sizing.stopLossPrice, signalId, tradeOrigin: isProTrade ? "pro" : "copy",
+    attempt = await Trade.create({ userId, pair: normalizedPair, direction: parameters.direction,
+      tp: sizing.takeProfitPrice, sl: sizing.stopLossPrice, notes: parameters.notes, tradeOrigin: isProTrade ? "pro" : "copy",
       sourceTradeId: isProTrade ? null : sourceTradeId, exchangeConnectionId, exchangeClientOrderId,
       quantity: sizing.positionQuantity, entryPrice: sizing.entryPrice, status: "pending",
       sizing, leverage: sizing.leverage, marginMode: context.marginMode, protectionStatus: "pending",
-      rawOrderResponse: { sizing, exchangeMode: getExchangeMode(), signalPricesRebased: rebaseForTestnet },
+      rawOrderResponse: { sizing, exchangeMode: getExchangeMode(), tradePricesRebased: rebaseForTestnet },
     });
-    const orderParams = { credentials: rawCreds, pair: normalizedPair, direction: signal.direction as "buy" | "sell",
+    const orderParams = { credentials: rawCreds, pair: normalizedPair, direction: parameters.direction as "buy" | "sell",
       clientOrderId: exchangeClientOrderId, quantity: sizing.positionQuantity, entryPrice: sizing.entryPrice,
       tp: sizing.takeProfitPrice, sl: sizing.stopLossPrice, sizing, marginMode: context.marginMode };
     orderSubmitted = true;

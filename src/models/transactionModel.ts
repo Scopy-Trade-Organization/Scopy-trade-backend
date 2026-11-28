@@ -51,8 +51,6 @@ const transactionSchema = new Schema(
     },
     claimToken: String,
     leaseUntil: Date,
-    retryable: Boolean,
-    confirmedAt: Date,
     scanFingerprint: String,
     scanMinTimestamp: Number,
     scanMaxTimestamp: Number,

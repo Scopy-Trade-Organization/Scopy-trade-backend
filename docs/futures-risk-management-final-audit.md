@@ -6,7 +6,7 @@ Audit date: 19 November 2026. This document supersedes the original implementati
 
 `tradePlanningService.planTrade()` is the read-only planner used by preview and the existing manual/copier execution flow. It retrieves market data and the exchange context, applies the same entry-deviation guard and decimal testnet rebasing, and calls `calculateTradeRisk()`. Connection ownership and credential decryption remain server-side. Legacy `balance` input is optional and ignored.
 
-Authenticated `POST /trades/preview` accepts `sourceTradeId` and `exchangeConnectionId`. It requires an active, protected source trade and active signal. Legacy preview fields remain, but now report the final rounded quantity, actual available futures balance and fee-inclusive estimated loss. Additional fields expose native order quantity, notional, leverage, initial margin and the full sizing snapshot. Preview neither changes leverage nor submits orders. Execution retains its account lock, duplicate guards, leverage verification, submission-time balance refresh, saved attempt, protection/recovery and monitoring.
+Authenticated `POST /trades/preview` accepts `sourceTradeId` and `exchangeConnectionId`. It requires an active, protected source trade. Legacy preview fields remain, but now report the final rounded quantity, actual available futures balance and fee-inclusive estimated loss. Additional fields expose native order quantity, notional, leverage, initial margin and the full sizing snapshot. Preview neither changes leverage nor submits orders. Execution retains its account lock, duplicate guards, leverage verification, submission-time balance refresh, saved attempt, protection/recovery and monitoring.
 
 ## Liquidation models
 

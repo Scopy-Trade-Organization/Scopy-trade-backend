@@ -26,6 +26,6 @@ export function getExchangeWebSocketUrl(exchange: ExchangeId): string {
     ? configured.replace(/^(wss:\/\/(?:ws|wspap)\.bitget\.com)\/v2\/ws\/private$/, "$1/v3/ws/private")
     : configured;
 }
-export function shouldRebaseTestnetSignals() { return isTestnet() && process.env.TESTNET_REBASE_SIGNAL_PRICES?.toLowerCase() !== "false"; }
+export function shouldRebaseTestnetTrades() { return isTestnet() && process.env.TESTNET_REBASE_TRADE_PRICES?.toLowerCase() !== "false"; }
 export const isBitgetDemo = isTestnet;
 export const isOkxDemo = isTestnet;

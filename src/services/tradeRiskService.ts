@@ -70,7 +70,7 @@ export function calculateTradeRisk(input: {
   const quantity = new D(orderQuantity).mul(multiplier);
   const notional = quantity.mul(entry);
   if (new D(orderQuantity).lt(decimal(rules.minimumQuantity, "Minimum quantity")) || quantity.lte(0)) {
-    throw new TradeRiskError("MINIMUM_QUANTITY", "The exchange minimum quantity would exceed your 2% risk allowance, including fees. Use a signal with a smaller stop distance or a larger available balance.");
+    throw new TradeRiskError("MINIMUM_QUANTITY", "The exchange minimum quantity would exceed your 2% risk allowance, including fees. Use a trade with a smaller stop distance or a larger available balance.");
   }
   if (notional.lt(decimal(rules.minimumNotional, "Minimum notional", true))) throw new TradeRiskError("MINIMUM_NOTIONAL", "The position permitted by your 2% risk allowance is below the exchange minimum order value.");
   if (new D(orderQuantity).gt(decimal(rules.maximumQuantity, "Maximum quantity")) || (rules.maximumNotional && notional.gt(decimal(rules.maximumNotional, "Maximum notional")))) throw new TradeRiskError("POSITION_LIMIT", "The calculated position exceeds the exchange's order or position limit.");

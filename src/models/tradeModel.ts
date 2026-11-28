@@ -30,11 +30,7 @@ const tradeSchema = new Schema(
       type: String,
       required: true,
     },
-    signalId: {
-      type: Schema.Types.ObjectId,
-      ref: "Signal",
-      required: true,
-    },
+    notes: { type: String, trim: true },
     tradeOrigin: {
       type: String,
       enum: ["pro", "copy"],
@@ -175,15 +171,8 @@ const tradeSchema = new Schema(
       type: String,
       default: null,
     },
+    // Total copier settlement: 20% of positive realized profit. Split equally on collection.
     platformFee: {
-      type: String,
-      default: null,
-    },
-    platformShare: {
-      type: String,
-      default: null,
-    },
-    proTraderShare: {
       type: String,
       default: null,
     },
@@ -192,22 +181,6 @@ const tradeSchema = new Schema(
       enum: ["pending", "processing", "collected", "failed", "waived", null],
       default: null,
     },
-    settlementNetwork: { type: String, default: null },
-    settlementAddress: { type: String, default: null },
-    settlementTransactionId: { type: String, default: null },
-    settlementBlockchainTransactionId: { type: String, default: null },
-    settlementError: { type: String, default: null },
-    settlementInvoicePending: { type: Boolean, default: false },
-    settlementInvoiceRetryAt: { type: Date, default: null },
-    settlementStartedAt: { type: Date, default: null },
-    settlementBatchId: { type: String, default: null, index: true },
-    settlementCompletedAt: { type: Date, default: null },
-    proTraderCreditStatus: {
-      type: String,
-      enum: ["pending", "credited", "waived", null],
-      default: null,
-    },
-    proTraderCreditedAt: { type: Date, default: null },
     parameterSyncStatus: {
       type: String,
       enum: ["pending", "synced", "failed", null],
@@ -222,8 +195,6 @@ const tradeSchema = new Schema(
   { timestamps: true },
 );
 
-// Prevent duplicate trades for the same signal on the same exchange connection
-tradeSchema.index({ signalId: 1, exchangeConnectionId: 1 }, { unique: true });
 
 tradeSchema.index(
   { sourceTradeId: 1, exchangeConnectionId: 1 },
@@ -234,7 +205,7 @@ tradeSchema.index(
 );
 
 tradeSchema.index({ userId: 1, status: 1, createdAt: -1 });
-tradeSchema.index({ settlementInvoicePending: 1, settlementInvoiceRetryAt: 1 });
+tradeSchema.index({ tradeOrigin: 1, feeStatus: 1, userId: 1 });
 tradeSchema.index(
   { exchangeConnectionId: 1, pair: 1 },
   {

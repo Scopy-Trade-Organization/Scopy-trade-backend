@@ -73,9 +73,9 @@ function envelope(exchange: ExchangeId, row: any) {
 }
 async function fixture(tradeOrigin: "pro" | "copy" = "pro") {
   const userId = new mongoose.Types.ObjectId();
-  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), settlementOwedUnits: 0 });
+  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), settlementOwed: mongoose.Types.Decimal128.fromString("0.000000") });
   return Trade.create({ userId, tradeOrigin, pair: "BTCUSDT", direction: "buy", quantity: "1", entryPrice: "100", tp: "110", sl: "95",
-    signalId: new mongoose.Types.ObjectId(), exchangeConnectionId: new mongoose.Types.ObjectId(), exchangeOrderId: "entry", status: "pending" });
+    exchangeConnectionId: new mongoose.Types.ObjectId(), exchangeOrderId: "entry", status: "pending" });
 }
 
 test("parameter refresh retains the private stream and replaces all old order aliases", async t => {
