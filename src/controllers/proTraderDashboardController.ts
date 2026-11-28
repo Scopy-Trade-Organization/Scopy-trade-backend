@@ -1,5 +1,5 @@
 import { ProtectionFailure, recordProtectionFailure } from "../services/tradeProtectionService.js";
-import { TradeRiskError, validateAmendmentRisk } from "../services/tradeRiskService.js";
+import { D, TradeRiskError, validateAmendmentRisk } from "../services/tradeRiskService.js";
 import { Request, Response } from "express";
 import mongoose from "mongoose";
 import AuditLog from "../models/auditLogModel.js";
@@ -212,7 +212,8 @@ export const updateProTrade = async (req: Request, res: Response) => {
       Number(raw?.data?.cumExecQty ?? 0) > 0 ||
       raw?.data?.status === "partial_fill";
     const entryLocked =
-      live.status === "filled" || trade.status === "filled" || partiallyFilled;
+      live.status === "filled" || trade.status === "filled" || partiallyFilled ||
+      !!trade.entryFillPrice || Number(trade.entryFilledQuantity ?? 0) > 0;
 
     const requestedEntry = String(req.body.entryPrice ?? trade.entryPrice);
     const requestedTp = String(req.body.tp ?? trade.tp);
@@ -224,15 +225,16 @@ export const updateProTrade = async (req: Request, res: Response) => {
         message: "Entry, take-profit, and stop-loss must be positive numbers.",
       });
     }
-    if (entryLocked && requestedEntry !== trade.entryPrice) {
+    if (entryLocked && !new D(requestedEntry).eq(trade.entryPrice)) {
       return res.status(409).json({
         success: false,
         message: "Entry price cannot be changed after the order starts filling.",
       });
     }
 
+    const liveFillPrice = Number(live.filledPrice) > 0 ? live.filledPrice : null;
     const effectiveEntry = Number(
-      entryLocked ? live.filledPrice || trade.entryFillPrice || trade.entryPrice : requestedEntry,
+      entryLocked ? liveFillPrice || trade.entryFillPrice || trade.entryPrice : requestedEntry,
     );
     const takeProfit = Number(requestedTp);
     const stopLoss = Number(requestedSl);
@@ -250,9 +252,9 @@ export const updateProTrade = async (req: Request, res: Response) => {
       });
     }
 
-    const entryChanged = requestedEntry !== trade.entryPrice;
-    const tpChanged = requestedTp !== trade.tp;
-    const slChanged = requestedSl !== trade.sl;
+    const entryChanged = !new D(requestedEntry).eq(trade.entryPrice);
+    const tpChanged = !new D(requestedTp).eq(trade.tp);
+    const slChanged = !new D(requestedSl).eq(trade.sl);
     if (!entryChanged && !tpChanged && !slChanged) {
       return res.status(200).json({
         success: true,
@@ -295,7 +297,7 @@ export const updateProTrade = async (req: Request, res: Response) => {
     trade.sl = amended.sl;
     if (amended.orderId) trade.exchangeOrderId = amended.orderId;
     if (live.status === "filled") trade.status = "filled";
-    if (live.filledPrice) trade.entryFillPrice = live.filledPrice;
+    if (entryLocked && liveFillPrice) trade.entryFillPrice = liveFillPrice;
     if (amended.protectionOrderIds) {
       trade.exchangeProtectionOrderIds = amended.protectionOrderIds;
       trade.exchangeProtectionOrderTransport = amended.protectionTransport ?? "algo";
@@ -316,12 +318,12 @@ export const updateProTrade = async (req: Request, res: Response) => {
     }
 
     const monitor = getTradeMonitorService();
-    await monitor.stopMonitoring(String(trade._id));
     await monitor.startMonitoring(String(trade._id));
     monitor.emit("tradeUpdate", {
       tradeId: String(trade._id),
       exchangeOrderId: trade.exchangeOrderId,
       status: trade.status,
+      entryPrice: trade.entryPrice,
       tp: trade.tp,
       sl: trade.sl,
       timestamp: new Date(),

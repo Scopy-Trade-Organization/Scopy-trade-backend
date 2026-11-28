@@ -81,7 +81,6 @@ async function updateOneCopiedTrade(tradeId: string, parameters: ProtectionUpdat
     await trade.save();
 
     const monitor = getTradeMonitorService();
-    await monitor.stopMonitoring(String(trade._id));
     await monitor.startMonitoring(String(trade._id));
     monitor.emit("tradeUpdate", {
       tradeId: String(trade._id),

@@ -196,6 +196,11 @@ export class TradeMonitorService extends EventEmitter {
       this.connections.set(connKey, wsConn);
     }
 
+    // Refresh order aliases in place. Parameter edits must not close a healthy
+    // private stream or leave stale protection orders mapped to the trade.
+    for (const [orderId, tracked] of wsConn.activeTrades) {
+      if (tracked.tradeId === tradeId) wsConn.activeTrades.delete(orderId);
+    }
     // Add trade to active monitoring
     wsConn!.activeTrades.set(trade.exchangeOrderId, monitoredTrade);
     for (const protectionOrderId of monitoredTrade.protectionOrderIds ?? []) {
@@ -213,7 +218,7 @@ export class TradeMonitorService extends EventEmitter {
     );
 
     // Connect WS if not already connected
-    if (!wsConn!.isConnected && !wsConn!.ws) {
+    if (!wsConn!.isConnected && !wsConn!.ws && !wsConn!.reconnectTimer) {
       if (exchange === "bybit") {
         await this.connectBybit(wsConn!);
       } else if (exchange === "bitget") {
@@ -239,29 +244,33 @@ export class TradeMonitorService extends EventEmitter {
    */
   async stopMonitoring(tradeId: string): Promise<void> {
     for (const [connKey, wsConn] of this.connections) {
+      let removed = false;
       for (const [orderId, monitored] of wsConn.activeTrades) {
         if (monitored.tradeId === tradeId) {
           wsConn.activeTrades.delete(orderId);
-          console.log(`[TradeMonitor] Stopped monitoring trade ${tradeId}`);
-
-          // Update DB
-          await Trade.updateOne(
-            { _id: tradeId },
-            {
-              $set: {
-                wsMonitoringActive: false,
-                monitoringStatus: "disconnected",
-              },
-            },
-          );
-
-          // If no more trades, close the connection
-          if (wsConn.activeTrades.size === 0) {
-            this.closeConnection(connKey);
-          }
-
-          return;
+          removed = true;
         }
+      }
+      if (removed) {
+        console.log(`[TradeMonitor] Stopped monitoring trade ${tradeId}`);
+
+        // Update DB
+        await Trade.updateOne(
+          { _id: tradeId },
+          {
+            $set: {
+              wsMonitoringActive: false,
+              monitoringStatus: "disconnected",
+            },
+          },
+        );
+
+        // If no more trades, close the connection
+        if (wsConn.activeTrades.size === 0) {
+          this.closeConnection(connKey);
+        }
+
+        return;
       }
     }
   }
