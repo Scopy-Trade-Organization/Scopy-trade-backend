@@ -20,6 +20,7 @@ import { Trade } from "../src/models/tradeModel.js";
 import User from "../src/models/userModel.js";
 import { processTradeClose, getProfitShareSummary } from "../src/services/profitSharingService.js";
 import { getProTrades, getProTradeCopiers } from "../src/controllers/proTraderDashboardController.js";
+import { getSettlementHistory } from "../src/controllers/copyTraderDashboardController.js";
 
 const wallet = TronWeb.address.fromPrivateKey("1".padStart(64, "0")) as string;
 const senderKey = "2".padStart(64, "0");
@@ -67,6 +68,40 @@ before(async () => {
   process.env.SYSTEM_WALLET_ADDRESS = wallet;
 }, { timeout: 180_000 });
 after(async () => { await mongoose.disconnect(); await replica?.stop(); });
+
+test("copier history isolates accounts, excludes claims and withdrawals, and paginates invoices", async () => {
+  const userId = new mongoose.Types.ObjectId();
+  const otherId = new mongoose.Types.ObjectId();
+  await Transaction.insertMany([
+    ...Array.from({ length: 21 }, (_, index) => ({
+      userId, type: "settlement", settlementRecordKind: "invoice", units: 10_123456,
+      status: index === 20 ? "COMPLETED" : "REVIEW", memo: `history-${userId}-${index}`,
+      createdAt: new Date(1_700_000_000_000 + index * 1000),
+      ...(index === 20 ? { transactionId: "9".repeat(64), completedAt: new Date(), address: wallet } : {}),
+    })),
+    { userId: otherId, type: "settlement", settlementRecordKind: "invoice", units: 50_000000, status: "REVIEW" },
+    { userId, type: "withdrawal", units: 1_000000, status: "COMPLETED" },
+    { userId, type: "settlement", settlementRecordKind: "payment", units: 10_123456, status: "CONFIRMED" },
+  ]);
+  async function history(page: string) {
+    let body: any;
+    const response = { json(value: unknown) { body = value; return this; }, status() { return this; } };
+    await getSettlementHistory({ user: userId, query: { page } } as any, response as any);
+    return body;
+  }
+  const first = await history("1");
+  assert.equal(first.success, true);
+  assert.deepEqual(first.pagination, { total: 21, page: 1, limit: 20, pages: 2 });
+  assert.equal(first.settlements.length, 20);
+  assert.equal(first.settlements[0].memo, `history-${userId}-20`);
+  assert.equal(first.settlements[0].amount, "10.123456");
+  assert.equal(first.settlements[0].transactionId, "9".repeat(64));
+  assert.equal(first.settlements[0].destinationAddress, wallet);
+  assert.ok(first.settlements.every((row: any) => row.memo.startsWith(`history-${userId}-`)));
+  assert.equal((await history("2")).settlements.length, 1);
+  assert.equal((await history("invalid")).pagination.page, 1);
+  assert.equal((await history("-1")).pagination.page, 1);
+});
 
 test("invoice creation, notification, chain completion and earnings are idempotent", async () => {
   const copierId = new mongoose.Types.ObjectId(), proId = new mongoose.Types.ObjectId();

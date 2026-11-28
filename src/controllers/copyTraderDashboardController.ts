@@ -1,5 +1,6 @@
 import { Request, Response } from "express";
 import { Trade } from "../models/tradeModel.js";
+import { Transaction } from "../models/transactionModel.js";
 import mongoose from "mongoose";
 import { withCurrentMarketPrices } from "../services/tradeMarketPriceService.js";
 import { formatUsdt } from "../helpers/usdt.js";
@@ -102,6 +103,36 @@ export async function getProfitShare(req: Request, res: Response) {
     return res.json({ success: true, profitShare: await profitSharePayload(req.user as mongoose.Types.ObjectId) });
   } catch {
     return res.status(503).json({ success: false, message: "Settlement details are temporarily unavailable. Please try again." });
+  }
+}
+
+export async function getSettlementHistory(req: Request, res: Response) {
+  try {
+    const page = Math.max(1, Math.min(10000, Number.parseInt(String(req.query.page || 1), 10) || 1));
+    const limit = 20;
+    const filter = { userId: req.user, type: "settlement", settlementRecordKind: { $ne: "payment" } };
+    const [invoices, total] = await Promise.all([
+      Transaction.find(filter)
+        .select("units status address memo transactionId createdAt completedAt")
+        .sort({ createdAt: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      Transaction.countDocuments(filter),
+    ]);
+    return res.json({
+      success: true,
+      settlements: invoices.map(invoice => ({
+        _id: invoice._id,
+        amount: formatUsdt(invoice.units),
+        status: invoice.status,
+        destinationAddress: invoice.address,
+        memo: invoice.memo,
+        transactionId: invoice.transactionId,
+        createdAt: invoice.createdAt,
+        completedAt: invoice.completedAt,
+      })),
+      pagination: { total, page, limit, pages: Math.max(1, Math.ceil(total / limit)) },
+    });
+  } catch {
+    return res.status(500).json({ success: false, message: "Settlement history is temporarily unavailable. Please try again." });
   }
 }
 

@@ -9,6 +9,7 @@ import {
   approveProfitShare,
   verifyProfitShare,
   getProfitShare,
+  getSettlementHistory,
 } from "../controllers/copyTraderDashboardController.js";
 
 const copyTraderDashboardRouter = Router();
@@ -26,6 +27,7 @@ copyTraderDashboardRouter.get("/subscriptions", mySubscriptions);
 copyTraderDashboardRouter.get("/notifications", notifications);
 copyTraderDashboardRouter.patch("/notifications/:id/read", readNotification);
 copyTraderDashboardRouter.get("/profit-share", getProfitShare);
+copyTraderDashboardRouter.get("/settlements", getSettlementHistory);
 copyTraderDashboardRouter.post("/profit-share/approve", copyLimit, approveProfitShare);
 copyTraderDashboardRouter.post("/profit-share/verify", copyLimit, verifyProfitShare);
 

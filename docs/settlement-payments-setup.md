@@ -116,7 +116,10 @@ requests. The database account needs permission to create those indexes.
 
 ## 5. Paying an invoice
 
-The copier dashboard displays the amount, receiving wallet, and unique memo.
+The copier dashboard has a **Pay settlement** button that reveals the amount,
+receiving wallet, unique memo, and payment verification form. The **Settlements**
+sidebar page also shows paginated invoice history, payment statuses, and confirmed
+transaction hashes at `/dashboard/copy-trader/settlements`.
 Users should send the **exact** amount on TRON and attach that memo as actual
 transaction metadata when their wallet supports it. A note saved only inside a wallet app is not a blockchain
 memo. Keep enough TRX in the sending wallet for network fees.
@@ -184,6 +187,7 @@ accepted as real USDT.
 Main endpoints:
 
 - `GET /api/copy-trader/dashboard/profit-share`: totals and current invoice.
+- `GET /api/copy-trader/dashboard/settlements?page=1`: the authenticated copier's invoice history (20 per page), excluding payment-claim records.
 - `POST /api/copy-trader/dashboard/profit-share/verify`: accepts `settlementId`,
   `transactionHash`.
 - `GET /api/copy-trader/dashboard/notifications`: notices and unread count.
