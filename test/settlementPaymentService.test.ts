@@ -20,7 +20,7 @@ import { Trade } from "../src/models/tradeModel.js";
 import User from "../src/models/userModel.js";
 import { processTradeClose, getProfitShareSummary } from "../src/services/profitSharingService.js";
 import { getProTrades, getProTradeCopiers } from "../src/controllers/proTraderDashboardController.js";
-import { getSettlementHistory } from "../src/controllers/copyTraderDashboardController.js";
+import { getProfitShare, getSettlementHistory } from "../src/controllers/copyTraderDashboardController.js";
 
 const wallet = TronWeb.address.fromPrivateKey("1".padStart(64, "0")) as string;
 const senderKey = "2".padStart(64, "0");
@@ -113,6 +113,16 @@ test("invoice creation, notification, chain completion and earnings are idempote
   }]);
   const invoices = await Promise.all([ensureSettlement(copierId), ensureSettlement(copierId)]);
   const invoice = invoices[0]!;
+  let paymentDetails: any;
+  await getProfitShare({ user: copierId } as any, {
+    json(value: unknown) { paymentDetails = value; return this; },
+    status() { return this; },
+  } as any);
+  assert.equal(paymentDetails.success, true);
+  assert.deepEqual(paymentDetails.profitShare.paymentInstructions, {
+    destinationAddress: process.env.SYSTEM_WALLET_ADDRESS,
+    asset: "USDT", network: "TRON (TRC-20)", amount: "12.000000", memo: invoice.memo,
+  });
   assert.equal(String(invoice._id), String(invoices[1]!._id));
   assert.equal(await Notification.countDocuments({ userId: copierId, kind: "settlement_due" }), 1);
   assert.equal((await Trade.findById(tradeId).lean())?.feeStatus, "processing");

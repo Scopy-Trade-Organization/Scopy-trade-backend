@@ -4,7 +4,7 @@ import { Transaction } from "../models/transactionModel.js";
 import mongoose from "mongoose";
 import { withCurrentMarketPrices } from "../services/tradeMarketPriceService.js";
 import { formatUsdt } from "../helpers/usdt.js";
-import { ensureSettlement, verifySettlement } from "../services/settlementPaymentService.js";
+import { ensureSettlement, verifySettlement, settlementWallet } from "../services/settlementPaymentService.js";
 import {
   getProfitShareSummary,
 } from "../services/profitSharingService.js";
@@ -95,7 +95,17 @@ export async function getProTradeById(req: Request, res: Response) {
 
 async function profitSharePayload(userId: mongoose.Types.ObjectId) {
   const settlement = await ensureSettlement(userId);
-  return { ...await getProfitShareSummary(userId), settlement: settlement ? { ...settlement, amount: formatUsdt(settlement.units), destinationAddress: settlement.address } : null };
+  return {
+    ...await getProfitShareSummary(userId),
+    settlement: settlement ? { ...settlement, amount: formatUsdt(settlement.units), destinationAddress: settlement.address } : null,
+    paymentInstructions: {
+      destinationAddress: settlement?.address || settlementWallet(),
+      asset: "USDT",
+      network: "TRON (TRC-20)",
+      amount: settlement ? formatUsdt(settlement.units) : null,
+      memo: settlement?.memo || null,
+    },
+  };
 }
 
 export async function getProfitShare(req: Request, res: Response) {
