@@ -32,6 +32,9 @@ const transactionSchema = new Schema(
       required: true,
     },
     tradeIds: [{ type: Schema.Types.ObjectId, ref: "Trade" }],
+    // Operator-created invoices can reconcile debt entered directly on a user.
+    settlementAdjustmentUnits: { type: Number, min: 0, validate: Number.isSafeInteger },
+    settlementAdjustmentReason: { type: String, trim: true },
     requestId: { type: String, trim: true },
     address: { type: String },
     memo: { type: String },

@@ -380,11 +380,15 @@ export async function verifySettlement(
         .session(session)
         .lean();
       if (
+        !Number.isSafeInteger(paid.settlementAdjustmentUnits ?? 0) ||
+        (paid.settlementAdjustmentUnits ?? 0) < 0 ||
+        (paid.settlementAdjustmentUnits ?? 0) > paid.units ||
+        ((paid.settlementAdjustmentUnits ?? 0) > 0 && !paid.settlementAdjustmentReason?.trim()) ||
         trades.length !== paid.tradeIds.length ||
         trades.reduce(
           (sum, trade) => sum + usdtUnits(trade.platformFee || "0"),
           0,
-        ) !== paid.units
+        ) + (paid.settlementAdjustmentUnits ?? 0) !== paid.units
       ) {
         throw new SettlementVerificationError(
           "Invoice trade fees do not reconcile. Contact support.",

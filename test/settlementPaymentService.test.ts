@@ -21,6 +21,7 @@ import User from "../src/models/userModel.js";
 import { processTradeClose, getProfitShareSummary } from "../src/services/profitSharingService.js";
 import { getProTrades, getProTradeCopiers } from "../src/controllers/proTraderDashboardController.js";
 import { getProfitShare, getSettlementHistory } from "../src/controllers/copyTraderDashboardController.js";
+import { createUserSettlement } from "../scripts/create-user-settlement.js";
 
 const wallet = TronWeb.address.fromPrivateKey("1".padStart(64, "0")) as string;
 const senderKey = "2".padStart(64, "0");
@@ -68,6 +69,54 @@ before(async () => {
   process.env.SYSTEM_WALLET_ADDRESS = wallet;
 }, { timeout: 180_000 });
 after(async () => { await mongoose.disconnect(); await replica?.stop(); });
+
+test("operator script invoices stored debt without trades and the payment clears it exactly once", async () => {
+  const userId = new mongoose.Types.ObjectId();
+  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), role: "CopyTrader", settlementOwed: mongoose.Types.Decimal128.fromString("12.123456") });
+  const preview = await createUserSettlement(String(userId));
+  assert.equal(preview.applied, false);
+  assert.equal(preview.amount, "12.123456");
+  assert.equal(await Transaction.countDocuments({ userId }), 0);
+  const result = await createUserSettlement(String(userId), true, "Manual test debt");
+  assert.equal(result.applied, true);
+  assert.equal((await User.findById(userId).lean())?.settlementOwed?.toString(), "12.123456");
+  assert.equal((await createUserSettlement(String(userId), true)).invoiceId, result.invoiceId);
+  assert.equal(await Transaction.countDocuments({ userId }), 1);
+  const invoice = await Transaction.findById(result.invoiceId).lean();
+  assert.equal(invoice?.settlementAdjustmentUnits, 12_123456);
+  assert.equal(invoice?.settlementAdjustmentReason, "Manual test debt");
+  assert.deepEqual(invoice?.tradeIds, []);
+  const paymentHash = userId.toString().padEnd(64, "0");
+  const { tx, info } = receipt(invoice);
+  tx.txID = paymentHash; info.id = paymentHash;
+  const factory = (() => ({ post: async (path: string) => ({ data: path.endsWith("gettransactionbyid") ? tx : info }) })) as any;
+  await Transaction.updateOne({ _id: invoice!._id }, { $unset: { settlementAdjustmentReason: "" } });
+  await assert.rejects(verifySettlement(userId, String(invoice!._id), paymentHash, factory), /do not reconcile/);
+  assert.equal((await Transaction.findById(invoice!._id).lean())?.status, "AWAITING_PAYMENT");
+  await Transaction.updateOne({ _id: invoice!._id }, { $set: { settlementAdjustmentReason: "Manual test debt" } });
+  await verifySettlement(userId, String(invoice!._id), paymentHash, factory);
+  await verifySettlement(userId, String(invoice!._id), paymentHash, factory);
+  assert.equal((await User.findById(userId).lean())?.settlementOwed?.toString(), "0.000000");
+  assert.equal((await Transaction.findById(invoice!._id).lean())?.status, "COMPLETED");
+  assert.equal(await Earning.countDocuments({ userId }), 0);
+});
+
+test("operator script rejects debt below minimum and trade fees exceeding the stored debt", async () => {
+  const userId = new mongoose.Types.ObjectId();
+  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), role: "CopyTrader", settlementOwed: mongoose.Types.Decimal128.fromString("9.000000") });
+  await assert.rejects(createUserSettlement(String(userId), true), /at least 10/);
+  await User.updateOne({ _id: userId }, { $set: { settlementOwed: mongoose.Types.Decimal128.fromString("12.000000") } });
+  await Trade.collection.insertOne({ userId, tradeOrigin: "copy", tradeResult: "profit", feeStatus: "pending", platformFee: "13.000000" });
+  await assert.rejects(createUserSettlement(String(userId), true), /exceed settlementOwed/);
+  assert.equal(await Transaction.countDocuments({ userId }), 0);
+  await User.updateOne({ _id: userId }, { $set: { settlementOwed: mongoose.Types.Decimal128.fromString("15.000000") } });
+  const created = await createUserSettlement(String(userId), true, "Stored balance correction");
+  const invoice = await Transaction.findById(created.invoiceId).lean();
+  assert.equal(invoice?.units, 15_000000);
+  assert.equal(invoice?.settlementAdjustmentUnits, 2_000000);
+  assert.equal(invoice?.tradeIds.length, 1);
+  assert.equal((await Trade.findOne({ userId }).lean())?.feeStatus, "processing");
+});
 
 test("copier history isolates accounts, excludes claims and withdrawals, and paginates invoices", async () => {
   const userId = new mongoose.Types.ObjectId();

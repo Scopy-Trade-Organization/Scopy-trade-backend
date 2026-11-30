@@ -179,6 +179,33 @@ emails retry.
 
 ## 6. Verify the installation
 
+### Create an invoice from a manually entered balance
+
+For a copier whose `settlementOwed` was entered manually, preview an invoice:
+
+```powershell
+npm run settlement:create -- --user-id USER_MONGODB_ID
+```
+
+Create it using the stored balance and `SYSTEM_WALLET_ADDRESS` from `.env`:
+
+```powershell
+npm run settlement:create -- --user-id USER_MONGODB_ID --apply --reason "Manually entered settlement balance"
+```
+
+The script requires at least 10 USDT and MongoDB replica set transaction support.
+It returns an existing open invoice unchanged. Otherwise it links eligible unpaid
+trade fees, marks them processing, and records any remaining debt in
+`settlementAdjustmentUnits` with `settlementAdjustmentReason`. The preview reports
+both amounts and writes nothing. The user's debt stays unchanged until payment
+is verified through the dashboard. Adjustment amounts do not create pro earnings;
+only linked trades do. No payment or email is sent by the script.
+
+Deploy the accompanying backend verification change before paying such invoices.
+Older backends reject invoices containing adjustments. The normal automatic
+invoice flow still uses trade fees. Dashboard access displays the invoice and
+performs its usual notification delivery.
+
 Run `npm test` and `npm run build` in the backend. Tests use an isolated MongoDB
 replica set and mocked receipts; they send no payments or emails. The first test
 run may download MongoDB's test binary. Build the frontend as usual too.
