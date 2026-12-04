@@ -2,10 +2,9 @@ import { Earning } from "../src/models/earningModel.js";
 import { drainCopyQueue } from "../src/services/automaticCopyService.js";
 import { CopyExecution, CopySubscription, CopyExecutionLock, CopyNotification } from "../src/models/copySubscriptionModel.js";
 import { executeTrade } from "../src/services/tradeExecutionService.js";
-import { getFinanceSummary, withdrawFunds, withdrawalOtpContext } from "../src/controllers/proFinanceController.js";
+import { getFinanceSummary, getEarnings, saveWalletAddress, withdrawFunds, requestWithdrawalQuote } from "../src/controllers/proFinanceController.js";
 import { quoteWithdrawalFee, networkFeeUnits, assertWithdrawalSize } from "../src/services/withdrawalFeeService.js";
 import { adjustProBalance } from "../src/services/proBalanceService.js";
-import { issueOtp } from "../src/services/otpService.js";
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import mongoose from "mongoose";
@@ -13,7 +12,7 @@ import axios from "axios";
 import { MongoMemoryReplSet } from "mongodb-memory-server";
 import { TronWeb } from "tronweb";
 import { ensureSettlement, validateSettlementReceipt, verifySettlement, scanSettlementInvoice, normalizeSettlementHash, runSettlementWorker, retrySettlementForUser, deliverSettlementEmails } from "../src/services/settlementPaymentService.js";
-import { MAINNET_USDT, TRANSFER_TOPIC, finishWithdrawal, reconcileProWithdrawal, processProWithdrawal } from "../src/services/proFinanceService.js";
+import { MAINNET_USDT, TRANSFER_TOPIC, finishWithdrawal, reconcileProWithdrawal, processProWithdrawal, runProPayoutWorker, creditProEarning } from "../src/services/proFinanceService.js";
 import { Transaction } from "../src/models/transactionModel.js";
 import { Notification } from "../src/models/notificationModel.js";
 import { Trade } from "../src/models/tradeModel.js";
@@ -198,7 +197,18 @@ test("100 USDT copy profit accrues 20 USDT debt and credits 10 USDT to the pro o
   await processTradeClose(String(copy._id), "200", "tp");
   assert.equal((await User.findById(copierId).lean())?.settlementOwed.toString(), "20.000000");
   assert.equal((await Trade.findById(copy._id).lean())?.platformFee, "20.000000");
-  assert.equal(await Earning.countDocuments({ tradeId: copy._id }), 0);
+  assert.equal((await Earning.findOne({ tradeId: copy._id }).lean())?.status, "PENDING");
+  assert.equal((await Earning.findOne({ tradeId: copy._id }).lean())?.units, 10_000_000);
+  assert.equal((await User.findById(proId).lean())?.proBalanceUnits, 0);
+  await processTradeClose(String(copy._id), "200", "tp");
+  assert.equal(await Earning.countDocuments({ tradeId: copy._id }), 1);
+  let pendingResponse: any;
+  const pendingRes = { status() { return this; }, json(value: any) { pendingResponse = value; return this; } };
+  await getProTradeCopiers({ user: proId, params: { tradeId: String(sourceId) } } as any, pendingRes as any);
+  assert.equal(pendingResponse.copiers[0].proTraderCreditStatus, "pending");
+  assert.equal(pendingResponse.totals.creditedProTraderShare, "0.000000");
+  await getProTrades({ user: proId, query: {} } as any, pendingRes as any);
+  assert.equal(pendingResponse.trades[0].copyStats.creditedProTraderShare, 0);
   const invoice = (await ensureSettlement(copierId))!;
   const paymentHash = "f".repeat(64);
   await verifySettlement(copierId, String(invoice._id), paymentHash, clientFor(chain(invoice, paymentHash)));
@@ -621,12 +631,18 @@ test("finance summary reads confirmed pro earnings from the dedicated collection
   const userId = new mongoose.Types.ObjectId();
   await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), role: "ProTrader", status: "active", isVerified: true, proBalanceUnits: 3_000_000 });
   await Earning.create({ userId, tradeId: new mongoose.Types.ObjectId(), units: 5_000_000, status: "COMPLETED" });
+  await Earning.create({ userId, tradeId: new mongoose.Types.ObjectId(), units: 2_000_001, status: "PENDING" });
+  await Earning.create({ userId: new mongoose.Types.ObjectId(), tradeId: new mongoose.Types.ObjectId(), units: 99_000_000, status: "PENDING" });
   let payload: any;
   await getFinanceSummary({ user: userId } as any, {
     setHeader() {}, status() { return this; }, json(value: any) { payload = value; return this; },
   } as any);
   assert.equal(payload.success, true);
-  assert.equal(payload.earned, "5.000000");
+  assert.equal(payload.earned, "7.000001");
+  assert.equal(payload.copierEarnings, "7.000001");
+  assert.equal(payload.pendingSettlement, "2.000001");
+  assert.equal(payload.settledEarnings, "5.000000");
+  assert.equal(payload.availableForWithdrawal, "3.000000");
   assert.equal(payload.available, "3.000000");
 });
 
@@ -742,10 +758,10 @@ function response() {
   return { payload: undefined as any, statusCode: 200, setHeader() {}, status(code: number) { this.statusCode = code; return this; }, json(value: any) { this.payload = value; return this; } };
 }
 
-test("OTP approval reserves the gross amount once and uses the server's quoted payout", async () => payoutEnvironment(async () => {
+test("withdrawals without OTP reserve the gross amount once and use the server's quoted payout", async () => payoutEnvironment(async () => {
   const f = await feeFixture("QUOTED", 100_000_000);
-  const otp = await issueOtp({ email: f.email, purpose: "withdrawal", userId: f.userId, context: withdrawalOtpContext(f.row.units, wallet, f.row.requestId!, f.row) });
-  const req = { user: f.userId, body: { amount: "100", otp, payoutUnits: 100_000_000, networkFeeReserveUnits: 0 }, get: () => f.row.requestId };
+  const req = { user: f.userId, body: { amount: "100", payoutUnits: 100_000_000, networkFeeReserveUnits: 0 }, get: () => f.row.requestId };
+  await User.updateOne({ _id: f.userId }, { $set: { withdrawalAddressChangedAt: new Date() } });
   const a = response(), b = response();
   await Promise.all([withdrawFunds(req as any, a as any), withdrawFunds(req as any, b as any)]);
   assert.equal(a.payload.success, true);
@@ -756,13 +772,12 @@ test("OTP approval reserves the gross amount once and uses the server's quoted p
   assert.equal(await Transaction.countDocuments({ userId: f.userId, type: "withdrawal", status: "QUEUED" }), 1);
 }));
 
-test("expired quotes and changes to OTP-bound fees cannot reserve funds", async () => payoutEnvironment(async () => {
+test("expired quotes and changed wallets cannot reserve funds", async () => payoutEnvironment(async () => {
   for (const expired of [false, true]) {
     const f = await feeFixture("QUOTED", 100_000_000);
-    const otp = await issueOtp({ email: f.email, purpose: "withdrawal", userId: f.userId, context: withdrawalOtpContext(f.row.units, wallet, f.row.requestId!, f.row) });
-    await Transaction.updateOne({ _id: f.row._id }, { $set: expired ? { quoteExpiresAt: new Date(0) } : { payoutUnits: 96_000_000, networkFeeReserveUnits: 4_000_000 } });
+      await Transaction.updateOne({ _id: f.row._id }, { $set: expired ? { quoteExpiresAt: new Date(0) } : { address: sender } });
     const res = response();
-    await withdrawFunds({ user: f.userId, body: { amount: "100", otp }, get: () => f.row.requestId } as any, res as any);
+    await withdrawFunds({ user: f.userId, body: { amount: "100" }, get: () => f.row.requestId } as any, res as any);
     assert.equal(res.statusCode, 400);
     assert.equal((await User.findById(f.userId))?.proBalanceUnits, 100_000_000);
     assert.equal((await Transaction.findById(f.row._id))?.status, "QUOTED");
@@ -777,4 +792,65 @@ test("unquoted pending withdrawals cannot broadcast at the company's expense", a
   assert.equal(calls, 0);
   assert.equal((await Transaction.findById(f.row._id))?.status, "FAILED");
   assert.equal((await User.findById(f.userId))?.proBalanceUnits, 110_000_000);
+}));
+
+
+test("wallet saves without email OTP and reports no withdrawal hold", async () => {
+  const userId = new mongoose.Types.ObjectId();
+  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), role: "ProTrader", status: "live", isVerified: true });
+  let payload: any;
+  const res = { setHeader() {}, status() { return this; }, json(value: any) { payload = value; return this; } };
+  await saveWalletAddress({ user: userId, body: { address: wallet }, headers: {} } as any, res as any);
+  assert.equal(payload.success, true);
+  const user = (await User.findById(userId).lean())!;
+  assert.equal(user.withdrawalAddress, wallet);
+  await getFinanceSummary({ user: userId } as any, res as any);
+  assert.equal(payload.walletUnlocksAt, user.withdrawalAddressChangedAt?.toISOString());
+  assert.ok(new Date(payload.walletUnlocksAt).getTime() <= Date.now());
+  await saveWalletAddress({ user: userId, body: { address: "invalid" }, headers: {} } as any, res as any);
+  assert.equal(payload.success, false);
+  assert.equal((await User.findById(userId).lean())?.withdrawalAddress, wallet);
+});
+
+test("recovery accrues historical unpaid profit and releases only confirmed settlement earnings", async () => {
+  const proId = new mongoose.Types.ObjectId(), copierId = new mongoose.Types.ObjectId();
+  const sourceId = new mongoose.Types.ObjectId(), unpaidId = new mongoose.Types.ObjectId(), paidId = new mongoose.Types.ObjectId();
+  await User.collection.insertOne({ _id: proId, email: `${proId}@example.com`, traderID: String(proId), role: "ProTrader", status: "active", isVerified: true, proBalanceUnits: 0 });
+  await Trade.collection.insertMany([
+    { _id: sourceId, userId: proId, tradeOrigin: "pro" },
+    { _id: unpaidId, userId: copierId, sourceTradeId: sourceId, exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", status: "closed", tradeResult: "profit", platformFee: "0.000003", feeStatus: "pending" },
+    { _id: paidId, userId: copierId, sourceTradeId: sourceId, exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", status: "closed", tradeResult: "profit", platformFee: "2.000001", feeStatus: "collected" },
+    { userId: copierId, sourceTradeId: sourceId, exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", status: "closed", tradeResult: "loss", platformFee: "0", feeStatus: "waived" },
+  ]);
+  await Transaction.create({ type: "settlement", userId: copierId, units: 2_000_001, status: "COMPLETED", tradeIds: [paidId], completedAt: new Date() });
+  for (let i = 0; i < 2; i++) await runProPayoutWorker();
+  assert.equal(await Earning.countDocuments({ userId: proId }), 2);
+  assert.equal((await Earning.findOne({ tradeId: unpaidId }).lean())?.status, "PENDING");
+  assert.equal((await Earning.findOne({ tradeId: unpaidId }).lean())?.units, 1);
+  assert.equal((await Earning.findOne({ tradeId: paidId }).lean())?.status, "COMPLETED");
+  assert.equal((await User.findById(proId).lean())?.proBalanceUnits, 1_000_000);
+  await Promise.all([creditProEarning(paidId), creditProEarning(paidId)]);
+  assert.equal((await User.findById(proId).lean())?.proBalanceUnits, 1_000_000);
+  let payload: any;
+  const res = { setHeader() {}, status() { return this; }, json(value: any) { payload = value; return this; } };
+  await getEarnings({ user: proId, query: {} } as any, res as any);
+  assert.equal(payload.rows.length, 2);
+  assert.equal(payload.rows.find((row: any) => String(row._id) === String(unpaidId)).earningStatus, "pending_settlement");
+  assert.equal(payload.rows.find((row: any) => String(row._id) === String(paidId)).earningStatus, "available_for_withdrawal");
+  await getFinanceSummary({ user: proId } as any, res as any);
+  assert.equal(payload.copierEarnings, "1.000001");
+  assert.equal(payload.pendingSettlement, "0.000001");
+  assert.equal(payload.availableForWithdrawal, "1.000000");
+});
+
+
+test("withdrawal fee quotes do not send or require email OTP", async () => payoutEnvironment(async () => {
+  const f = await feeFixture("QUOTED", 100_000_000);
+  await User.updateOne({ _id: f.userId }, { $set: { withdrawalAddressChangedAt: new Date() } });
+  const res = response();
+  await requestWithdrawalQuote({ user: f.userId, body: { amount: "100" }, get: () => f.row.requestId } as any, res as any);
+  assert.equal(res.payload.success, true);
+  assert.equal(res.payload.quote.payoutAmount, "97.000000");
+  assert.equal(res.payload.message, "Withdrawal fee quote ready.");
+  assert.equal((await User.findById(f.userId).lean())?.financeOtpSentAt, undefined);
 }));

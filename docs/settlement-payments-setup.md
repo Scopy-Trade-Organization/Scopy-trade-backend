@@ -21,7 +21,14 @@ use PROCESSING, CONFIRMED, and REJECTED states. A unique `network` /
 or expired.
 
 Pro-trader earnings have their own schema in `src/models/earningModel.ts` and
-collection `earnings`, with one unique earning per trade. Transaction `type` is
+collection `earnings`, with one unique earning per copied trade. A profitable close
+records the pro's share as `PENDING` in the same transaction as the copier's debt.
+The pro receives half of the 20% fee (10% of copier profit), rounded down to a
+USDT micro-unit per trade. Confirmed settlement changes the earning to
+`COMPLETED` and credits the withdrawable balance atomically, exactly once.
+The pro finance worker also backfills missing historical earnings and retries
+release of collected fees without crediting an existing completed earning twice.
+Transaction `type` is
 `withdrawal` or `settlement`. Amounts use integer USDT micro-units (`units`):
 1 USDT is 1,000,000 units. There are no discriminators or demo finance modes.
 The user model stores the total unpaid amount in `settlementOwed` (a Decimal128 USDT amount, such as `12.500000`). Trade close adds fees and confirmed payment subtracts the
@@ -176,6 +183,49 @@ The invoice stays fixed if more trades close. Those later fees may produce a
 second invoice if they reach 10 USDT. Confirmed payment credits each pro earning
 once. Dashboard notifications are stored even if email delivery fails; failed
 emails retry.
+
+The pro dashboard and earnings page distinguish total copier earnings from unpaid
+settlement earnings and the current withdrawable balance. `GET
+/api/pro-trader/dashboard/finance` returns `copierEarnings` (pending + settled),
+`pendingSettlement`, `settledEarnings`, `rankBonuses`, and
+`availableForWithdrawal` (current balance after withdrawals, refunds, and network
+fees). Existing `earned` includes copier earnings plus credited rank bonuses;
+`available` remains an alias for the current balance. All amounts are USDT strings.
+
+Wallet and withdrawal email OTP checks and sending are temporarily commented out,
+and changing a wallet imposes no 24-hour withdrawal hold. `POST
+/api/pro-trader/dashboard/wallet` accepts `{ address }` directly. Withdrawals use
+`POST /api/pro-trader/dashboard/withdraw/quote` with `{ amount }` and an
+`Idempotency-Key` header, followed by `POST /api/pro-trader/dashboard/withdraw`
+with the same amount and key to confirm. The old `/withdraw/request-otp` endpoint
+is a compatibility alias for quoting and sends no email. Quotes still expire,
+require the saved wallet and sufficient settled funds, and use server-calculated
+network fees. Live payout configuration is still required to send funds.
+
+### Manually set a pro trader's withdrawal balance
+
+Run from the backend directory. The script loads `MONGO_URI` from `.env`.
+Preview a target available balance without writing:
+
+```powershell
+npm run pro:set-withdrawal-balance -- --email pro@example.com --amount 25
+```
+
+Apply it with an audit reason:
+
+```powershell
+npm run pro:set-withdrawal-balance -- --email pro@example.com --amount 25 --apply --reason "Withdrawal flow test"
+```
+
+Use `--user-id <MongoDB-user-ID>` instead of `--email` if preferred. The amount is
+the exact target USDT balance, not an increment; zero resets the available balance.
+Up to six decimal places are supported. Every applied adjustment records its
+previous balance, new balance, delta, and reason in the audit log, atomically with
+the balance update. Copier earnings and pending withdrawals are unchanged.
+The output includes the previous balance so you can restore it after testing.
+Outstanding network debt must be reconciled before setting a positive balance.
+The script sets a database balance; actual payouts still require a funded company
+wallet and live payout configuration.
 
 ## 6. Verify the installation
 

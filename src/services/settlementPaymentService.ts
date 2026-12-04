@@ -418,6 +418,7 @@ export async function verifySettlement(
       );
       if (collected.modifiedCount !== trades.length)
         throw new SettlementVerificationError("Trade fee allocation changed.");
+      for (const trade of trades) await creditProEarning(trade._id, session);
       // Copying access is derived from this balance and processing fees, not a separate flag.
       await Notification.create(
         [
@@ -447,11 +448,6 @@ export async function verifySettlement(
       },
     ).catch(() => undefined); // A DB outage leaves an expiring lease, never an unlocked confirmed hash.
     throw error;
-  }
-  for (const tradeId of invoice.tradeIds) {
-    await creditProEarning(tradeId).catch(() =>
-      console.error("[Settlement] Pro credit requires retry", String(tradeId)),
-    );
   }
   return Transaction.findOne({ type: "settlement", _id: id, userId }).lean();
 }

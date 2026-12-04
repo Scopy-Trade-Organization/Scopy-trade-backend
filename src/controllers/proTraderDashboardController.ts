@@ -53,7 +53,7 @@ export const getProTrades = async (req: Request, res: Response) => {
       creditedProTraderShare: number;
     }>([
       { $match: { tradeOrigin: "copy", sourceTradeId: { $in: tradeIds } } },
-      { $lookup: { from: Earning.collection.name, localField: "_id", foreignField: "tradeId", as: "credit" } },
+      { $lookup: { from: Earning.collection.name, localField: "_id", foreignField: "tradeId", pipeline: [{ $match: { status: "COMPLETED" } }], as: "credit" } },
       { $set: { proTraderShare: { $divide: [{ $floor: { $divide: [{ $multiply: [{ $convert: { input: "$platformFee", to: "decimal", onError: 0, onNull: 0 } }, 1000000] }, 2] } }, 1000000] } } },
       {
         $group: {
@@ -127,7 +127,7 @@ export const getProTradeCopiers = async (req: Request, res: Response) => {
       .populate("userId", "firstName lastName traderID profilePhoto")
       .sort({ createdAt: 1 })
       .lean();
-    const earnings = await Earning.find({ tradeId: { $in: copies.map(copy => copy._id) } }).select("tradeId units").lean();
+    const earnings = await Earning.find({ tradeId: { $in: copies.map(copy => copy._id) }, status: "COMPLETED" }).select("tradeId units").lean();
     const credited = new Map(earnings.map(earning => [String(earning.tradeId), earning.units]));
     const rows = copies.map(copy => ({ ...copy, ...settlementShares(copy.platformFee), proTraderCreditStatus: credited.has(String(copy._id)) ? "credited" : "pending" }));
     return res.status(200).json({

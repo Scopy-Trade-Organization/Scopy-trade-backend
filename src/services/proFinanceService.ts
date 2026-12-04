@@ -27,19 +27,34 @@ export function liveClient() {
   return new TronWeb({ fullHost: host, privateKey, ...(process.env.TRON_PRO_API_KEY ? { headers: { "TRON-PRO-API-KEY": process.env.TRON_PRO_API_KEY } } : {}) });
 }
 
-/** Only paid settlements can fund earnings. */
-export async function creditProEarning(tradeId: mongoose.Types.ObjectId): Promise<void> {
-  await mongoose.connection.transaction(async session => {
-    const trade = await Trade.findOne({ _id: tradeId, feeStatus: "collected" }).session(session).lean();
-    if (!trade?.sourceTradeId || await Earning.exists({ tradeId }).session(session)) return;
-    const settlement = await Transaction.findOne({ type: "settlement", status: "COMPLETED", tradeIds: trade._id }).session(session).lean();
-    if (!settlement) return;
-    const source = await Trade.findOne({ _id: trade.sourceTradeId, tradeOrigin: "pro" }).session(session).lean();
-    if (!source) throw new Error("Missing source pro trade.");
-    const units = usdtUnits(settlementShares(trade.platformFee).proTraderShare);
-    await Earning.create([{ tradeId: trade._id, userId: source.userId, status: "COMPLETED", units, completedAt: new Date() }], { session });
-    await adjustProBalance(source.userId, units, 0, session);
-  }, { writeConcern: { w: "majority" }, readConcern: { level: "snapshot" } });
+/** Accrual never changes the withdrawable balance. The close transaction owns it. */
+export async function accrueProEarning(trade: any, session: mongoose.ClientSession) {
+  if (trade.tradeOrigin !== "copy" || trade.status !== "closed" || trade.tradeResult !== "profit" || !trade.sourceTradeId) return;
+  const source = await Trade.findOne({ _id: trade.sourceTradeId, tradeOrigin: "pro" }).session(session).lean();
+  if (!source) throw new Error("Missing source pro trade.");
+  await Earning.updateOne({ tradeId: trade._id }, { $setOnInsert: {
+    tradeId: trade._id, userId: source.userId, status: "PENDING",
+    units: usdtUnits(settlementShares(trade.platformFee).proTraderShare),
+    createdAt: trade.closedAt || new Date(),
+  } }, { upsert: true, session });
+}
+
+/** Only a confirmed settlement can release accrued earnings, exactly once. */
+export async function creditProEarning(tradeId: mongoose.Types.ObjectId, session?: mongoose.ClientSession): Promise<void> {
+  if (!session) {
+    await mongoose.connection.transaction(async activeSession => {
+      await creditProEarning(tradeId, activeSession);
+    }, { writeConcern: { w: "majority" }, readConcern: { level: "snapshot" } });
+    return;
+  }
+  const trade = await Trade.findOne({ _id: tradeId, tradeOrigin: "copy", status: "closed", tradeResult: "profit", feeStatus: "collected" }).session(session).lean();
+  if (!trade?.sourceTradeId) return;
+  const settlement = await Transaction.findOne({ type: "settlement", status: "COMPLETED", userId: trade.userId, tradeIds: trade._id }).session(session).lean();
+  if (!settlement) return;
+  await accrueProEarning(trade, session);
+  const earning = await Earning.findOneAndUpdate({ tradeId, status: "PENDING" },
+    { $set: { status: "COMPLETED", completedAt: settlement.completedAt || new Date() } }, { session, new: true }).lean();
+  if (earning) await adjustProBalance(earning.userId, earning.units, 0, session);
 }
 
 export function assertPayoutTransaction(transaction: any, address: string, units: number, sender: string, feeLimitSun = 100_000_000) {
@@ -113,7 +128,7 @@ export async function processProWithdrawal(id: mongoose.Types.ObjectId, clientFa
   const sender = tron.defaultAddress.base58;
   if (!sender) throw new Error("Company address unavailable.");
   if (row.status === "QUEUED") {
-    const user = await User.findOne({ _id: row.userId, status: "active", isVerified: true }).lean();
+    const user = await User.findOne({ _id: row.userId, status: { $in: ["active", "live"] }, isVerified: true }).lean();
     if (!user) {
       await Transaction.updateOne({ type: "withdrawal", _id: id, status: "QUEUED" }, { $set: { lastError: "Payout paused while account is inactive." } });
       return;
@@ -253,12 +268,18 @@ export async function runProPayoutWorker() {
   working = true;
   try {
     const credits = await Trade.aggregate<{ _id: mongoose.Types.ObjectId }>([
-      { $match: { tradeOrigin: "copy", feeStatus: "collected", ...(creditCursor ? { _id: { $gt: creditCursor } } : {}) } },
+      { $match: { tradeOrigin: "copy", status: "closed", tradeResult: "profit", ...(creditCursor ? { _id: { $gt: creditCursor } } : {}) } },
       { $lookup: { from: Earning.collection.name, localField: "_id", foreignField: "tradeId", as: "credit" } },
-      { $match: { "credit.0": { $exists: false } } }, { $sort: { _id: 1 } }, { $limit: 100 }, { $project: { _id: 1 } },
+      { $match: { $or: [{ "credit.0": { $exists: false } }, { feeStatus: "collected", "credit.status": "PENDING" }] } }, { $sort: { _id: 1 } }, { $limit: 100 }, { $project: { _id: 1 } },
     ]);
     for (const trade of credits) {
-      try { await creditProEarning(trade._id); } catch { console.error("[Pro payouts] Credit requires retry", String(trade._id)); }
+      try {
+        await mongoose.connection.transaction(async session => {
+          const copy = await Trade.findById(trade._id).session(session).lean();
+          if (copy) await accrueProEarning(copy, session);
+          await creditProEarning(trade._id, session);
+        });
+      } catch { console.error("[Pro payouts] Credit requires retry", String(trade._id)); }
     }
     creditCursor = credits.length === 100 ? credits[credits.length - 1]!._id : undefined;
     const rows = await Transaction.find({ type: "withdrawal", status: { $in: ["QUEUED", "SIGNED"] } }).sort({ updatedAt: 1 }).limit(20).select("_id").lean();

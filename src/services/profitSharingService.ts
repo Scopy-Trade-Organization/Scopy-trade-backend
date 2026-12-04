@@ -1,3 +1,4 @@
+import { accrueProEarning } from "./proFinanceService.js";
 import { D } from "./tradeRiskService.js";
 import { settlementAmount } from "../helpers/settlement.js";
 import User from "../models/userModel.js";
@@ -97,6 +98,7 @@ export async function processTradeClose(
       const updated = await User.updateOne({ _id: result.userId, settlementOwed: { $gte: settlementAmount("0") } },
         { $inc: { settlementOwed: amount } }, { session });
       if (updated.matchedCount !== 1) throw new Error("Settlement balance unavailable.");
+      await accrueProEarning(result, session);
     }
     return result;
   });

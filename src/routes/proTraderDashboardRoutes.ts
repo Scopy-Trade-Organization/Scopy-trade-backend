@@ -3,6 +3,7 @@ import {
   saveWalletAddress,
   getWalletAddress,
   requestWithdrawalOtp,
+  requestWithdrawalQuote,
   requestWalletOtp,
   getWithdrawalRequest,
   getFinanceSummary,
@@ -53,6 +54,7 @@ proTraderDashboardRouter.patch("/trades/:tradeId", updateProTrade);
 proTraderDashboardRouter.post("/trades/:tradeId/close", closeProTrade);
 
 proTraderDashboardRouter.post("/withdraw", financeLimit, withdrawFunds);
+proTraderDashboardRouter.post("/withdraw/quote", financeLimit, requestWithdrawalQuote);
 proTraderDashboardRouter.post(
   "/withdraw/request-otp",
   financeLimit,

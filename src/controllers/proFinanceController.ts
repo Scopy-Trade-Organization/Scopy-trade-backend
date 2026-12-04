@@ -54,8 +54,7 @@ async function account(req: Request) {
   const user = await User.findOne({
     _id: req.user,
     role: "ProTrader",
-    // status: "active",
-    status: "live",
+    status: { $in: ["active", "live"] },
     isVerified: true,
   }).lean();
   if (!user)
@@ -115,14 +114,13 @@ function ready(user: Awaited<ReturnType<typeof account>>) {
     throw new InputError(
       "Outstanding network fees must be covered before withdrawing.",
     );
-  if (
-    !user.withdrawalAddressChangedAt ||
-    Date.now() - user.withdrawalAddressChangedAt.getTime() < 24 * 60 * 60_000
-  ) {
-    throw new InputError(
-      "Withdrawals unlock 24 hours after verifying your wallet.",
-    );
+  // Temporarily disabled: the 24-hour hold after adding or changing a wallet.
+  /*
+  if (!user.withdrawalAddressChangedAt ||
+      Date.now() - user.withdrawalAddressChangedAt.getTime() < 24 * 60 * 60_000) {
+    throw new InputError("Withdrawals unlock 24 hours after verifying your wallet.");
   }
+  */
 }
 
 function page(req: Request) {
@@ -166,8 +164,8 @@ export const getFinanceSummary = handler(async (req, res) => {
   const user = await account(req);
   const [earned, reserved, bonuses] = await Promise.all([
     Earning.aggregate([
-      { $match: { userId: req.user, status: "COMPLETED" } },
-      { $group: { _id: null, units: { $sum: "$units" } } },
+      { $match: { userId: req.user, status: { $in: ["PENDING", "COMPLETED"] } } },
+      { $group: { _id: "$status", units: { $sum: "$units" } } },
     ]),
     Transaction.aggregate([
       { $match: { type: "withdrawal" } },
@@ -184,22 +182,25 @@ export const getFinanceSummary = handler(async (req, res) => {
       { $group: { _id: null, amount: { $sum: "$bonus" } } },
     ]),
   ]);
+  const pendingUnits = earned.find(row => row._id === "PENDING")?.units || 0;
+  const settledUnits = earned.find(row => row._id === "COMPLETED")?.units || 0;
+  const bonusUnits = Math.round((bonuses[0]?.amount || 0) * 1_000_000);
   res.json({
     success: true,
+    copierEarnings: formatUsdt(pendingUnits + settledUnits),
+    pendingSettlement: formatUsdt(pendingUnits),
+    settledEarnings: formatUsdt(settledUnits),
+    rankBonuses: formatUsdt(bonusUnits),
+    availableForWithdrawal: formatUsdt(user.proBalanceUnits || 0),
     accountId: String(user._id),
     available: formatUsdt(user.proBalanceUnits || 0),
     networkFeeOwed: formatUsdt(user.proNetworkFeeOwedUnits || 0),
     earned: formatUsdt(
-      (earned[0]?.units || 0) +
-        Math.round((bonuses[0]?.amount || 0) * 1_000_000),
+      pendingUnits + settledUnits + bonusUnits,
     ),
     reserved: formatUsdt(reserved[0]?.units || 0),
     withdrawalAddress: user.withdrawalAddress || null,
-    walletUnlocksAt: user.withdrawalAddressChangedAt
-      ? new Date(
-          user.withdrawalAddressChangedAt.getTime() + 24 * 60 * 60_000,
-        ).toISOString()
-      : null,
+    walletUnlocksAt: user.withdrawalAddressChangedAt?.toISOString() || null,
     liveEnabled: process.env.PRO_PAYOUT_LIVE_ENABLED === "true",
   });
 });
@@ -221,8 +222,10 @@ async function throttleOtp(userId: mongoose.Types.ObjectId) {
 }
 
 export const requestWalletOtp = handler(async (req, res) => {
-  const user = await account(req);
-  const address = wallet(req.body.address);
+  await account(req);
+  wallet(req.body.address);
+  // Wallet email verification is temporarily disabled.
+  /*
   await throttleOtp(user._id);
   const code = await issueOtp({
     email: user.email,
@@ -238,6 +241,8 @@ export const requestWalletOtp = handler(async (req, res) => {
     "Verify TRON withdrawal wallet: " + address,
   );
   res.json({ success: true, message: "Wallet verification code sent." });
+  */
+  res.json({ success: true, message: "Email verification is disabled. Save your wallet directly." });
 });
 
 export const saveWalletAddress = handler(async (req, res) => {
@@ -245,6 +250,8 @@ export const saveWalletAddress = handler(async (req, res) => {
   const address = wallet(req.body.address);
   await mongoose.connection.transaction(
     async (session) => {
+      // Wallet email OTP is temporarily disabled.
+      /*
       const valid = await consumeOtp({
         email: user.email,
         purpose: "withdrawal",
@@ -254,8 +261,9 @@ export const saveWalletAddress = handler(async (req, res) => {
       });
       if (!valid)
         throw new InputError("Invalid or expired wallet verification code.");
+      */
       const updated = await User.updateOne(
-        { _id: user._id, status: "active", isVerified: true },
+        { _id: user._id, status: { $in: ["active", "live"] }, isVerified: true },
         {
           $set: {
             withdrawalAddress: address,
@@ -269,7 +277,7 @@ export const saveWalletAddress = handler(async (req, res) => {
         [
           {
             userId: user._id,
-            action: "Wallet Address Verified",
+            action: "Wallet Address Saved",
             details: { address },
             ipAddress: req.ip,
           },
@@ -282,11 +290,11 @@ export const saveWalletAddress = handler(async (req, res) => {
   res.json({
     success: true,
     withdrawalAddress: address,
-    message: "Wallet verified. Live withdrawals unlock in 24 hours.",
+    message: "Wallet saved. No withdrawal waiting period applies.",
   });
 });
 
-export const requestWithdrawalOtp = handler(async (req, res) => {
+export const requestWithdrawalQuote = handler(async (req, res) => {
   const user = await account(req);
   const units = amountUnits(req.body.amount),
     key = requestId(req);
@@ -334,6 +342,8 @@ export const requestWithdrawalOtp = handler(async (req, res) => {
     ).lean();
   }
   if (!quote) throw new Error("Withdrawal quote unavailable.");
+  // Withdrawal email OTP is temporarily disabled. Keep the server fee quote.
+  /*
   await throttleOtp(user._id);
   const code = await issueOtp({
     email: user.email,
@@ -358,12 +368,16 @@ export const requestWithdrawalOtp = handler(async (req, res) => {
       formatUsdt(quote.payoutUnits!) +
       " USDT. Unused reserve is returned to your balance after confirmation. Failed transfers may still consume network fees.",
   );
+  */
   res.json({
     success: true,
-    message: "Withdrawal verification code sent.",
+    message: "Withdrawal fee quote ready.",
     quote: publicWithdrawal(quote),
   });
 });
+
+// Compatibility for clients still using /withdraw/request-otp.
+export const requestWithdrawalOtp = requestWithdrawalQuote;
 
 export const withdrawFunds = handler(async (req, res) => {
   const user = await account(req);
@@ -403,8 +417,10 @@ export const withdrawFunds = handler(async (req, res) => {
           .lean();
         if (!quote?.payoutUnits || quote.networkFeeReserveUnits === undefined)
           throw new InputError(
-            "Request a new network fee quote and verification code.",
+            "Request a new network fee quote.",
           );
+        // Withdrawal email OTP is temporarily disabled.
+        /*
         const valid = await consumeOtp({
           email: user.email,
           purpose: "withdrawal",
@@ -421,11 +437,12 @@ export const withdrawFunds = handler(async (req, res) => {
           throw new InputError(
             "Invalid or expired withdrawal verification code.",
           );
+        */
         const debited = await User.updateOne(
           {
             _id: user._id,
             role: "ProTrader",
-            status: "active",
+            status: { $in: ["active", "live"] },
             isVerified: true,
             withdrawalAddress: user.withdrawalAddress,
             withdrawalAddressChangedAt: user.withdrawalAddressChangedAt ?? null,
@@ -510,7 +527,7 @@ export const getEarnings = handler(async (req, res) => {
         from: Earning.collection.name,
         localField: "_id",
         foreignField: "tradeId",
-        pipeline: [{ $match: { userId: req.user, status: "COMPLETED" } }],
+        pipeline: [{ $match: { userId: req.user } }],
         as: "earning",
       },
     },
@@ -525,6 +542,7 @@ export const getEarnings = handler(async (req, res) => {
             $project: {
               _id: 1,
               tradeId: 1,
+              userId: 1,
               pair: 1,
               closedAt: 1,
               realizedPnl: 1,
@@ -543,7 +561,11 @@ export const getEarnings = handler(async (req, res) => {
     rows: (result?.rows || []).map((row: any) => ({
       ...row,
       ...settlementShares(row.platformFee),
-      proTraderCreditStatus: row.earning ? "credited" : "pending",
+      copierId: row.userId,
+      earningStatus: row.earning?.status === "COMPLETED" ? "available_for_withdrawal" : "pending_settlement",
+      earnedAmount: row.earning ? formatUsdt(row.earning.units) : settlementShares(row.platformFee).proTraderShare,
+      settledAt: row.earning?.completedAt || null,
+      proTraderCreditStatus: row.earning?.status === "COMPLETED" ? "credited" : "pending",
     })),
     page: current,
     pages: Math.max(1, Math.ceil((result?.count[0]?.total || 0) / limit)),
