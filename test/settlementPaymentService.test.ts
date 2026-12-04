@@ -69,6 +69,45 @@ before(async () => {
 }, { timeout: 180_000 });
 after(async () => { await mongoose.disconnect(); await replica?.stop(); });
 
+test("verification reconciles a documented balance adjustment and credits only actual trade fees", async () => {
+  const userId = new mongoose.Types.ObjectId(), proId = new mongoose.Types.ObjectId();
+  const sourceId = new mongoose.Types.ObjectId(), tradeId = new mongoose.Types.ObjectId();
+  await User.collection.insertMany([
+    { _id: userId, email: `${userId}@example.com`, traderID: String(userId), role: "CopyTrader", settlementOwed: mongoose.Types.Decimal128.fromString("12.117800") },
+    { _id: proId, email: `${proId}@example.com`, traderID: String(proId), proBalanceUnits: 0 },
+  ]);
+  await Trade.collection.insertMany([
+    { _id: sourceId, userId: proId, tradeOrigin: "pro", exchangeConnectionId: new mongoose.Types.ObjectId() },
+    { _id: tradeId, userId, sourceTradeId: sourceId, exchangeConnectionId: new mongoose.Types.ObjectId(), tradeOrigin: "copy", tradeResult: "profit", status: "closed", platformFee: "0.117800", feeStatus: "processing" },
+  ]);
+  const invoice = await Transaction.create({
+    userId, type: "settlement", settlementRecordKind: "invoice", units: 12_117800,
+    address: wallet, memo: `SCOPY-${userId}`, status: "AWAITING_PAYMENT", tradeIds: [tradeId],
+    settlementAdjustmentUnits: 12_000000, settlementAdjustmentReason: "Manually entered settlement balance",
+  });
+  const paymentHash = userId.toString().padEnd(64, "0");
+  const { tx, info } = receipt(invoice);
+  tx.txID = paymentHash; info.id = paymentHash;
+  const factory = (() => ({ post: async (path: string) => ({ data: path.endsWith("gettransactionbyid") ? tx : info }) })) as any;
+  for (const invalid of [-1, 0.5, 13_000000, 11_000000]) {
+    await Transaction.collection.updateOne({ _id: invoice._id }, { $set: { settlementAdjustmentUnits: invalid } });
+    await assert.rejects(verifySettlement(userId, String(invoice._id), paymentHash, factory), /do not reconcile/);
+  }
+  await Transaction.updateOne({ _id: invoice._id }, { $set: { settlementAdjustmentUnits: 12_000000 }, $unset: { settlementAdjustmentReason: "" } });
+  await assert.rejects(verifySettlement(userId, String(invoice._id), paymentHash, factory), /do not reconcile/);
+  assert.equal((await User.findById(userId).lean())?.settlementOwed?.toString(), "12.117800");
+  assert.equal((await Transaction.findById(invoice._id).lean())?.status, "AWAITING_PAYMENT");
+  assert.equal((await Trade.findById(tradeId).lean())?.feeStatus, "processing");
+  await Transaction.updateOne({ _id: invoice._id }, { $set: { settlementAdjustmentReason: "Manually entered settlement balance" } });
+  await verifySettlement(userId, String(invoice._id), paymentHash, factory);
+  await verifySettlement(userId, String(invoice._id), paymentHash, factory);
+  assert.equal((await User.findById(userId).lean())?.settlementOwed?.toString(), "0.000000");
+  assert.equal((await Transaction.findById(invoice._id).lean())?.status, "COMPLETED");
+  assert.equal((await Trade.findById(tradeId).lean())?.feeStatus, "collected");
+  assert.equal((await User.findById(proId).lean())?.proBalanceUnits, 58_900);
+  assert.equal(await Earning.countDocuments({ tradeId }), 1);
+});
+
 test("copier history isolates accounts, excludes claims and withdrawals, and paginates invoices", async () => {
   const userId = new mongoose.Types.ObjectId();
   const otherId = new mongoose.Types.ObjectId();
