@@ -131,15 +131,11 @@ export async function sendOtpEmail(
 export async function sendWelcomeEmail(
   to: string,
   firstName: string,
-  status: "active" | "waitlist",
 ): Promise<void> {
-  const waitlisted = status === "waitlist";
-  const intro = waitlisted
-    ? `Hi ${firstName}, your email is verified and your SCopyTrade account has been added to the waitlist. We'll email you when access is activated.`
-    : `Hi ${firstName}, your email is verified and your SCopyTrade account is active. You can now sign in and get started.`;
+  const intro = `Hi ${firstName}, your email is verified and your SCopyTrade account is active. You can now sign in and get started.`;
   await sendEmail({
     to,
-    subject: waitlisted ? "Welcome to the SCopyTrade waitlist" : "Welcome to SCopyTrade",
+    subject: "Welcome to SCopyTrade",
     text: intro,
     html: renderLayout("Welcome to SCopyTrade", intro, ""),
   });

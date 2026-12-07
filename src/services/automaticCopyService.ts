@@ -89,8 +89,8 @@ export async function drainCopyQueue(dependencies: { executeTrade?: typeof execu
             await CopyExecution.updateOne({ _id: job._id }, { $set: { status: "skipped", reason: "Subscription was stopped before execution.", completedAt: new Date() } });
             continue;
           }
-          if (!await User.exists({ _id: job.copierId, role: "CopyTrader", status: { $in: ["active", "live"] } })) throw new Error("Your account is currently unavailable for copying. Contact support.");
-          if (!await User.exists({ _id: source.userId, role: "ProTrader", status: { $in: ["active", "live"] } })) throw new Error("This pro trader is currently unavailable for copying.");
+          if (!await User.exists({ _id: job.copierId, role: "CopyTrader", status: "active" })) throw new Error("Your account is currently unavailable for copying. Contact support.");
+          if (!await User.exists({ _id: source.userId, role: "ProTrader", status: "active" })) throw new Error("This pro trader is currently unavailable for copying.");
           if (!["pending", "filled"].includes(source.status)) throw new Error("The pro trader's position closed before your copy could be opened.");
           if (source.protectionStatus !== "confirmed") {
             // Preserve the evidence as observed, even if monitoring later clears it.

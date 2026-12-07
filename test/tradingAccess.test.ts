@@ -2,6 +2,10 @@ import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
 import cookieParser from "cookie-parser";
+import bcrypt from "bcrypt";
+import { registerUser, login, refreshToken, verifySignupOtp } from "../src/controllers/authControllers.js";
+import { issueOtp } from "../src/services/otpService.js";
+import { migrateUserStatuses } from "../scripts/migrate-user-statuses.js";
 import mongoose from "mongoose";
 import type { AddressInfo } from "node:net";
 import { MongoMemoryReplSet } from "mongodb-memory-server";
@@ -11,22 +15,29 @@ import { CopySubscription, CopyExecution, CopyExecutionLock } from "../src/model
 import { ExchangeConnection } from "../src/models/exchangeConnectionModel.js";
 import proRouter from "../src/routes/proTraderDashboardRoutes.js";
 import copyRouter from "../src/routes/copyTraderDashboardRoutes.js";
-import { signAccessToken } from "../src/helpers/jwtHelper.js";
+import { signRefreshToken, signAccessToken } from "../src/helpers/jwtHelper.js";
 import { drainCopyQueue, enqueueAutomaticCopies } from "../src/services/automaticCopyService.js";
 import { getProfitShareSummary } from "../src/services/profitSharingService.js";
 
 let database: MongoMemoryReplSet;
 let server: ReturnType<express.Express["listen"]>;
 let baseUrl: string;
+const originalOtpSecret = process.env.OTP_SECRET, originalRefreshExpiry = process.env.JWT_REFRESH_EXPIRES_IN;
 const originalSecret = process.env.JWT_SECRET, originalExpiry = process.env.JWT_EXPIRES_IN;
 before(async () => {
   database = await MongoMemoryReplSet.create({ replSet: { count: 1 }, instanceOpts: [{ launchTimeout: 60_000 }] });
   await mongoose.connect(database.getUri());
   await Promise.all([User.init(), CopySubscription.init(), CopyExecution.init(), CopyExecutionLock.init()]);
+  process.env.OTP_SECRET = "user-status-tests-only-32-character-secret";
+  process.env.JWT_REFRESH_EXPIRES_IN = "7d";
   process.env.JWT_SECRET = "trading-access-tests-only-32-character-secret";
   process.env.JWT_EXPIRES_IN = "15m";
   const app = express();
   app.use(express.json(), cookieParser());
+  app.post("/register", registerUser);
+  app.post("/login", login);
+  app.post("/refresh", refreshToken);
+  app.post("/verify-signup", verifySignupOtp);
   app.use("/pro", proRouter);
   app.use("/copy", copyRouter);
   server = app.listen(0, "127.0.0.1");
@@ -40,49 +51,56 @@ after(async () => {
   });
   await mongoose.disconnect();
   await database?.stop();
+  if (originalOtpSecret === undefined) delete process.env.OTP_SECRET; else process.env.OTP_SECRET = originalOtpSecret;
+  if (originalRefreshExpiry === undefined) delete process.env.JWT_REFRESH_EXPIRES_IN; else process.env.JWT_REFRESH_EXPIRES_IN = originalRefreshExpiry;
   if (originalSecret === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = originalSecret;
   if (originalExpiry === undefined) delete process.env.JWT_EXPIRES_IN; else process.env.JWT_EXPIRES_IN = originalExpiry;
 });
 async function user(role: "ProTrader" | "CopyTrader", status?: string) {
   const _id = new mongoose.Types.ObjectId();
-  await User.collection.insertOne({ _id, email: `${_id}@example.com`, firstName: "Test", lastName: "Trader", traderID: String(_id), role, ...(status ? { status } : {}), sessionVersion: 0, settlementOwed: mongoose.Types.Decimal128.fromString("0.000000") });
+  await User.collection.insertOne({ _id, email: `${_id}@example.com`, firstName: "Test", lastName: "Trader", traderID: String(_id), role, isVerified: status !== "pending", ...(status ? { status } : {}), sessionVersion: 0, settlementOwed: mongoose.Types.Decimal128.fromString("0.000000") });
   return { _id, cookie: `user_token=${signAccessToken(String(_id), "user", 0)}` };
 }
 function request(path: string, cookie: string, method = "POST") {
-  return fetch(baseUrl + path, { method, headers: { Cookie: cookie, "Content-Type": "application/json" }, ...(method === "POST" ? { body: JSON.stringify({ status: "live" }) } : {}) });
+  return fetch(baseUrl + path, { method, headers: { Cookie: cookie, "Content-Type": "application/json" }, ...(method === "POST" ? { body: JSON.stringify({}) } : {}) });
 }
 
-test("only pro trade creation is temporarily restricted; copying and management stay accessible", async () => {
-  for (const status of ["active", "waitlist", "suspended", undefined]) {
+test("pending and suspended accounts cannot use platform routes", async () => {
+  for (const status of ["pending", "suspended"]) {
     const pro = await user("ProTrader", status), copier = await user("CopyTrader", status);
-    const response = await request("/pro/trades", pro.cookie);
-    assert.equal(response.status, 403, `pro creation: ${status}`);
-    assert.equal((await response.json()).message, "Live trading is coming soon.");
-    assert.equal((await request("/copy/traders/invalid/copy", copier.cookie)).status, 400);
-    assert.equal((await request("/pro/trades", pro.cookie, "GET")).status, 200);
-    assert.equal((await request(`/copy/traders/${pro._id}/copy`, copier.cookie, "DELETE")).status, 200);
-    // A missing trade returns 404, demonstrating management is not blocked by status.
-    assert.equal((await request(`/pro/trades/${new mongoose.Types.ObjectId()}/close`, pro.cookie)).status, 404);
+    for (const [path, cookie, method] of [
+      ["/pro/trades", pro.cookie, "POST"], ["/pro/trades", pro.cookie, "GET"],
+      ["/copy/traders", copier.cookie, "GET"], ["/copy/traders/invalid/copy", copier.cookie, "POST"],
+      [`/pro/trades/${new mongoose.Types.ObjectId()}/close`, pro.cookie, "POST"],
+    ]) {
+      const response = await request(path!, cookie!, method!);
+      assert.equal(response.status, 403, path);
+      assert.equal((await response.json()).code, status === "pending" ? "EMAIL_NOT_VERIFIED" : "ACCOUNT_SUSPENDED");
+    }
   }
 });
 
-test("live users pass access checks and a database downgrade takes effect with the same session", async () => {
-  const pro = await user("ProTrader", "live"), copier = await user("CopyTrader", "live");
+test("active users can create trades and suspension blocks the existing session", async () => {
+  const pro = await user("ProTrader", "active"), copier = await user("CopyTrader", "active");
+  // Invalid trade input reaches validation after authentication succeeds.
   assert.equal((await request("/pro/trades", pro.cookie)).status, 400);
   assert.equal((await request("/copy/traders/invalid/copy", copier.cookie)).status, 400);
-  await User.updateMany({ _id: { $in: [pro._id, copier._id] } }, { $set: { status: "active" } });
+  await User.updateMany({ _id: { $in: [pro._id, copier._id] } }, { $set: { status: "suspended" } });
   assert.equal((await request("/pro/trades", pro.cookie)).status, 403);
-  assert.equal((await request("/copy/traders/invalid/copy", copier.cookie)).status, 400);
+  assert.equal((await request("/copy/traders/invalid/copy", copier.cookie)).status, 403);
 });
 
-test("active copy traders can discover active and live pro traders", async () => {
-  const pro = await user("ProTrader", "live"), activePro = await user("ProTrader", "active"), copier = await user("CopyTrader", "active");
+test("active copy traders discover only active pro traders", async () => {
+  const unavailable = await Promise.all([user("ProTrader", "pending"), user("ProTrader", "suspended")]);
+  const activePro = await user("ProTrader", "active"), copier = await user("CopyTrader", "active");
   const discovery = await request("/copy/traders", copier.cookie, "GET");
   assert.equal(discovery.status, 200);
   const traders = (await discovery.json()).traders as { _id: string }[];
-  assert.ok(traders.some(trader => trader._id === String(pro._id)));
   assert.ok(traders.some(trader => trader._id === String(activePro._id)));
-  assert.equal((await request(`/copy/traders/${pro._id}`, copier.cookie, "GET")).status, 200);
+  for (const pro of unavailable) {
+    assert.ok(!traders.some(trader => trader._id === String(pro._id)));
+    assert.equal((await request(`/copy/traders/${pro._id}`, copier.cookie, "GET")).status, 404);
+  }
 });
 
 test("legacy accounts can subscribe without allocation and restart the same subscription", async () => {
@@ -262,9 +280,9 @@ test("settlement debt permits subscriptions while remaining due for trade execut
   await assert.rejects(getProfitShareSummary(copier._id), /Settlement balance unavailable/);
 });
 
-test("automatic copying accepts active and live accounts using normal account availability", async () => {
-  for (const [copierStatus, proStatus] of [["live", "live"], ["active", "live"], ["active", "active"], ["waitlist", "live"], ["suspended", "live"], ["live", "active"], ["live", "suspended"]]) {
-    const copier = await user("CopyTrader", "live"), pro = await user("ProTrader", "live");
+test("automatic copying requires both accounts to remain active", async () => {
+  for (const [copierStatus, proStatus] of [["active", "active"], ["pending", "active"], ["suspended", "active"], ["active", "pending"], ["active", "suspended"]]) {
+    const copier = await user("CopyTrader", "active"), pro = await user("ProTrader", "active");
     const sourceId = new mongoose.Types.ObjectId(), connectionId = new mongoose.Types.ObjectId();
     const subscription = await CopySubscription.create({ copierId: copier._id, proTraderId: pro._id, exchangeConnectionId: connectionId, startedAt: new Date(Date.now() - 5000) });
     await Trade.collection.insertOne({ _id: sourceId, userId: pro._id, exchangeConnectionId: new mongoose.Types.ObjectId(), status: "filled", protectionStatus: "confirmed", createdAt: new Date(), pair: "BTCUSDT", tradeOrigin: "pro" });
@@ -273,9 +291,76 @@ test("automatic copying accepts active and live accounts using normal account av
     await User.updateOne({ _id: pro._id }, { $set: { status: proStatus } });
     let executions = 0;
     await drainCopyQueue({ executeTrade: async () => { executions++; return { status: 201, body: {} }; } });
-    const allowed = ["active", "live"].includes(copierStatus!) && ["active", "live"].includes(proStatus!);
+    const allowed = copierStatus === "active" && proStatus === "active";
     assert.equal(executions, allowed ? 1 : 0);
     const job = await CopyExecution.findOne({ subscriptionId: subscription._id }).lean();
     assert.equal(job?.status, allowed ? "completed" : "failed");
   }
+});
+
+async function post(path: string, body: unknown, cookie = "") {
+  return fetch(baseUrl + path, { method: "POST", headers: { Cookie: cookie, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+}
+
+test("registration bypasses email verification and creates an active account", async () => {
+  const email = "status-registration@example.com", password = "StrongPassword123!";
+  const response = await post("/register", { firstName: "Test", lastName: "Trader", email, password, confirmPassword: password, role: "CopyTrader" });
+  assert.equal(response.status, 201);
+  assert.equal((await response.json()).data.status, "active");
+  assert.equal((await User.findOne({ email }).lean())?.isVerified, true);
+  assert.equal((await post("/login", { email, password })).status, 200);
+});
+
+test("login and refresh reject pending and suspended accounts", async () => {
+  const password = "StrongPassword123!", hashed = await bcrypt.hash(password, 4);
+  for (const status of ["active", "pending", "suspended"]) {
+    const account = await user("CopyTrader", status);
+    await User.updateOne({ _id: account._id }, { $set: { password: hashed } });
+    const email = (await User.findById(account._id).lean())!.email;
+    const refreshed = signRefreshToken(String(account._id), "user", 0);
+    assert.equal((await post("/login", { email, password })).status, status === "active" ? 200 : 403);
+    assert.equal((await post("/refresh", {}, `refresh_token=${refreshed}`)).status, status === "active" ? 200 : 403);
+  }
+});
+
+test("signup verification activates pending users and preserves suspension", async () => {
+  for (const status of ["pending", "suspended"]) {
+    const account = await user("CopyTrader", status);
+    await User.updateOne({ _id: account._id }, { $set: { isVerified: false } });
+    const email = (await User.findById(account._id).lean())!.email;
+    const otp = await issueOtp({ email, purpose: "signup", userId: account._id });
+    assert.equal((await post("/verify-signup", { email, otp })).status, 200);
+    const verified = await User.findById(account._id).lean();
+    assert.equal(verified?.isVerified, true);
+    assert.equal(verified?.status, status === "pending" ? "active" : "suspended");
+  }
+});
+
+test("schema accepts exactly three user statuses", async () => {
+  for (const status of ["pending", "active", "suspended", "live", "waitlist"]) {
+    const account = new User({ firstName: "Test", lastName: "Trader", email: "schema@example.com", traderID: "schema", status });
+    assert.equal(!!account.validateSync(), ["live", "waitlist"].includes(status));
+  }
+});
+
+test("legacy status migration previews, preserves verification and suspension, and can be rerun", async () => {
+  const accounts = [];
+  for (const status of ["live", "waitlist"]) {
+    for (const isVerified of [true, false]) {
+      const account = await user("CopyTrader", status);
+      await User.collection.updateOne({ _id: account._id }, { $set: { isVerified } });
+      accounts.push({ ...account, status, isVerified });
+    }
+  }
+  const suspended = await user("CopyTrader", "suspended");
+  assert.deepEqual(await migrateUserStatuses(), { applied: false, active: 2, pending: 2 });
+  for (const account of accounts) assert.equal((await User.collection.findOne({ _id: account._id }))?.status, account.status);
+  assert.deepEqual(await migrateUserStatuses(true), { applied: true, active: 2, pending: 2 });
+  for (const account of accounts) {
+    const migrated = await User.findById(account._id).lean();
+    assert.equal(migrated?.status, account.isVerified ? "active" : "pending");
+    assert.equal(migrated?.isVerified, account.isVerified);
+  }
+  assert.equal((await User.findById(suspended._id).lean())?.status, "suspended");
+  assert.deepEqual(await migrateUserStatuses(true), { applied: true, active: 0, pending: 0 });
 });

@@ -13,7 +13,7 @@ import { isValidTronAddress } from "../helpers/tronAddress.js";
 import { formatUsdt, usdtUnits } from "../helpers/usdt.js";
 import { consumeOtp, issueOtp } from "../services/otpService.js";
 import { sendOtpEmail } from "../services/emailService.js";
-import { liveClient } from "../services/proFinanceService.js";
+import { liveClient, PayoutConfigurationError } from "../services/proFinanceService.js";
 
 class InputError extends Error {}
 
@@ -36,13 +36,16 @@ function handler(fn: (req: Request, res: Response) => Promise<unknown>) {
       await fn(req, res);
     } catch (error) {
       const input = error instanceof InputError;
+      const configuration = error instanceof PayoutConfigurationError;
       if (!input)
         console.error("[Pro finance] Request failed", {
           name: error instanceof Error ? error.name : "Unknown",
+          code: configuration ? error.code : (error as { code?: unknown } | null)?.code,
         });
       res.status(input ? 400 : 503).json({
         success: false,
-        message: input
+        ...(configuration ? { code: error.code } : {}),
+        message: input || configuration
           ? error.message
           : "Financial service temporarily unavailable. Retry with the same request ID.",
       });
@@ -54,7 +57,7 @@ async function account(req: Request) {
   const user = await User.findOne({
     _id: req.user,
     role: "ProTrader",
-    status: { $in: ["active", "live"] },
+    status: "active",
     isVerified: true,
   }).lean();
   if (!user)
@@ -263,7 +266,7 @@ export const saveWalletAddress = handler(async (req, res) => {
         throw new InputError("Invalid or expired wallet verification code.");
       */
       const updated = await User.updateOne(
-        { _id: user._id, status: { $in: ["active", "live"] }, isVerified: true },
+        { _id: user._id, status: "active", isVerified: true },
         {
           $set: {
             withdrawalAddress: address,
@@ -442,7 +445,7 @@ export const withdrawFunds = handler(async (req, res) => {
           {
             _id: user._id,
             role: "ProTrader",
-            status: { $in: ["active", "live"] },
+            status: "active",
             isVerified: true,
             withdrawalAddress: user.withdrawalAddress,
             withdrawalAddressChangedAt: user.withdrawalAddressChangedAt ?? null,
@@ -457,7 +460,7 @@ export const withdrawFunds = handler(async (req, res) => {
         );
         if (debited.modifiedCount !== 1)
           throw new InputError(
-            "Balance or wallet changed. Refresh and request a new code.",
+            "Balance or wallet changed. Refresh and request a new fee quote.",
           );
         result = await Transaction.findOneAndUpdate(
           { _id: quote._id, status: "QUOTED" },

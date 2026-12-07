@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from "express";
 import User from "../models/userModel.js";
+import { userAccessError } from "../helpers/userAccess.js";
 import Admin from "../models/adminModel.js";
 import { verifyToken } from "../helpers/jwtHelper.js";
 
@@ -23,6 +24,9 @@ export const userAuthenticate = async (
 
     const currentUser = await User.findById(decoded.sub).select("+sessionVersion");
     if (!currentUser || currentUser.sessionVersion !== decoded.sv) throw new Error("Invalid session");
+
+    const accessError = userAccessError(currentUser);
+    if (accessError) return res.status(403).json(accessError);
 
     req.user = currentUser._id;
     return next();

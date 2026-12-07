@@ -325,7 +325,7 @@ export const fetchAllUsers = async (req: Request, res: Response) => {
     }
 
     if (status) {
-      const validStatuses = ["active", "suspended", "waitlist"];
+      const validStatuses = ["pending", "active", "suspended"];
       if (!validStatuses.includes(String(status))) {
         return res.status(400).json({
           success: false,

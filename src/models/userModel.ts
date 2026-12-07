@@ -64,7 +64,7 @@ const userSchema = new Schema(
     },
     status: {
       type: String,
-      enum: ["active", "suspended", "waitlist", "live"],
+      enum: ["pending", "active", "suspended"],
       default: "active",
     },
     isVerified: {

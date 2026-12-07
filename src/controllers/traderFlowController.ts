@@ -21,7 +21,7 @@ function page(req: Request) { return Math.max(1, Math.min(10000, Number.parseInt
 
 export const discoverTraders = handler(async (req, res) => {
   const current = page(req), limit = 12;
-  const filter = { role: "ProTrader", status: { $in: ["active", "live"] } };
+  const filter = { role: "ProTrader", status: "active" };
   const [users, total] = await Promise.all([
     User.find(filter).select("_id").sort({ createdAt: -1, _id: -1 }).skip((current - 1) * limit).limit(limit).lean(),
     User.countDocuments(filter),
@@ -40,7 +40,7 @@ export const startCopying = handler(async (req, res) => {
   const { exchangeConnectionId } = req.body ?? {};
   if (!mongoose.isValidObjectId(req.params.traderId) || !mongoose.isValidObjectId(exchangeConnectionId)) return res.status(400).json({ success: false, message: "Select a trader and an exchange account." });
   const proTraderId = new mongoose.Types.ObjectId(String(req.params.traderId));
-  if (String(proTraderId) === String(req.user) || !await User.exists({ _id: proTraderId, role: "ProTrader", status: { $in: ["active", "live"] } })) return res.status(404).json({ success: false, message: "This pro trader is unavailable." });
+  if (String(proTraderId) === String(req.user) || !await User.exists({ _id: proTraderId, role: "ProTrader", status: "active" })) return res.status(404).json({ success: false, message: "This pro trader is unavailable." });
   const existing = await CopySubscription.findOne({ copierId: req.user, proTraderId, active: true }).lean();
   if (existing) return res.status(409).json({ success: false, message: "You already copy this trader. Stop copying before changing the account." });
   const connection = await ExchangeConnection.findOne({ _id: exchangeConnectionId, userId: req.user, isActive: true }).lean();

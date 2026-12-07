@@ -12,17 +12,23 @@ import { usdtUnits } from "../helpers/usdt.js";
 
 export const MAINNET_USDT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
 export const TRANSFER_TOPIC = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+export class PayoutConfigurationError extends Error {
+  constructor(public code: string, message: string) { super(message); this.name = "PayoutConfigurationError"; }
+}
 // Incoming verification and outgoing payouts use the same mainnet provider.
 export function tronHost(): string {
   const host = (process.env.TRON_FULL_HOST?.trim() || "https://api.trongrid.io").replace(/\/+$/, "");
-  if (host !== "https://api.trongrid.io") throw new Error("TRON_FULL_HOST must use the mainnet TronGrid endpoint.");
+  if (host !== "https://api.trongrid.io") throw new PayoutConfigurationError("PAYOUT_HOST_INVALID", "Withdrawals are unavailable because the payout provider is not configured for TRON mainnet. Contact support.");
   return host;
 }
 
 export function liveClient() {
-  if (process.env.PRO_PAYOUT_LIVE_ENABLED !== "true") throw new Error("Live payouts are disabled.");
+  if (process.env.PRO_PAYOUT_LIVE_ENABLED !== "true") throw new PayoutConfigurationError("PAYOUTS_DISABLED", "Live withdrawals are currently disabled. Contact support.");
   const privateKey = process.env.TRON_COMPANY_PRIVATE_KEY;
-  if (!privateKey || !/^[0-9a-f]{64}$/i.test(privateKey)) throw new Error("Configure the company signing key.");
+  if (!privateKey || !/^[0-9a-f]{64}$/i.test(privateKey) || BigInt("0x" + privateKey) === 0n ||
+      BigInt("0x" + privateKey) >= 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n) {
+    throw new PayoutConfigurationError("PAYOUT_SIGNING_KEY_INVALID", "Withdrawals are unavailable because the payout signing key is missing or invalid. Contact support.");
+  }
   const host = tronHost();
   return new TronWeb({ fullHost: host, privateKey, ...(process.env.TRON_PRO_API_KEY ? { headers: { "TRON-PRO-API-KEY": process.env.TRON_PRO_API_KEY } } : {}) });
 }
@@ -128,7 +134,7 @@ export async function processProWithdrawal(id: mongoose.Types.ObjectId, clientFa
   const sender = tron.defaultAddress.base58;
   if (!sender) throw new Error("Company address unavailable.");
   if (row.status === "QUEUED") {
-    const user = await User.findOne({ _id: row.userId, status: { $in: ["active", "live"] }, isVerified: true }).lean();
+    const user = await User.findOne({ _id: row.userId, status: "active", isVerified: true }).lean();
     if (!user) {
       await Transaction.updateOne({ type: "withdrawal", _id: id, status: "QUEUED" }, { $set: { lastError: "Payout paused while account is inactive." } });
       return;

@@ -610,9 +610,9 @@ test("scanner retries an incomplete page without advancing its checkpoint", asyn
 
 test("automatic copy worker checks settlement independently immediately before execution", async () => {
   const f = await fixture(), proId = new mongoose.Types.ObjectId(), sourceId = new mongoose.Types.ObjectId();
-  await User.updateOne({ _id: f.userId }, { $set: { status: "live" } });
+  await User.updateOne({ _id: f.userId }, { $set: { status: "active" } });
   const subscriptionId = new mongoose.Types.ObjectId(), connectionId = new mongoose.Types.ObjectId();
-  await User.collection.insertOne({ _id: proId, role: "ProTrader", status: "live", email: `${proId}@example.com`, traderID: String(proId) });
+  await User.collection.insertOne({ _id: proId, role: "ProTrader", status: "active", email: `${proId}@example.com`, traderID: String(proId) });
   const startedAt = new Date(Date.now() - 5000);
   await Trade.collection.insertOne({ _id: sourceId, userId: proId, status: "filled", protectionStatus: "confirmed", createdAt: new Date(), pair: "BTCUSDT", tradeOrigin: "pro", exchangeConnectionId: new mongoose.Types.ObjectId() });
   await CopySubscription.collection.insertOne({ _id: subscriptionId, copierId: f.userId, proTraderId: proId, exchangeConnectionId: connectionId, active: true, allocation: 100, startedAt });
@@ -797,7 +797,7 @@ test("unquoted pending withdrawals cannot broadcast at the company's expense", a
 
 test("wallet saves without email OTP and reports no withdrawal hold", async () => {
   const userId = new mongoose.Types.ObjectId();
-  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), role: "ProTrader", status: "live", isVerified: true });
+  await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), role: "ProTrader", status: "active", isVerified: true });
   let payload: any;
   const res = { setHeader() {}, status() { return this; }, json(value: any) { payload = value; return this; } };
   await saveWalletAddress({ user: userId, body: { address: wallet }, headers: {} } as any, res as any);
@@ -853,4 +853,42 @@ test("withdrawal fee quotes do not send or require email OTP", async () => payou
   assert.equal(res.payload.quote.payoutAmount, "97.000000");
   assert.equal(res.payload.message, "Withdrawal fee quote ready.");
   assert.equal((await User.findById(f.userId).lean())?.financeOtpSentAt, undefined);
+}));
+
+test("withdrawal setup errors return specific codes without exposing signing keys or debiting funds", async () => payoutEnvironment(async () => {
+  const f = await feeFixture("QUOTED", 100_000_000);
+  const cases = [
+    { enabled: "false", key: "1".padStart(64, "0"), host: "https://api.trongrid.io", code: "PAYOUTS_DISABLED" },
+    { enabled: "true", key: "", host: "https://api.trongrid.io", code: "PAYOUT_SIGNING_KEY_INVALID" },
+    { enabled: "true", key: "invalid-private-key-test-value", host: "https://api.trongrid.io", code: "PAYOUT_SIGNING_KEY_INVALID" },
+    { enabled: "true", key: "0".repeat(64), host: "https://api.trongrid.io", code: "PAYOUT_SIGNING_KEY_INVALID" },
+    { enabled: "true", key: "f".repeat(64), host: "https://api.trongrid.io", code: "PAYOUT_SIGNING_KEY_INVALID" },
+    { enabled: "true", key: "1".padStart(64, "0"), host: "https://api.shasta.trongrid.io", code: "PAYOUT_HOST_INVALID" },
+  ];
+  const previousHost = process.env.TRON_FULL_HOST;
+  const previousLog = console.error;
+  const logs: unknown[] = [];
+  console.error = (...args: unknown[]) => { logs.push(args); };
+  try {
+    for (const row of cases) {
+      process.env.PRO_PAYOUT_LIVE_ENABLED = row.enabled;
+      process.env.TRON_COMPANY_PRIVATE_KEY = row.key;
+      process.env.TRON_FULL_HOST = row.host;
+      for (const handler of [requestWithdrawalQuote, withdrawFunds]) {
+        const res = response();
+        await handler({ user: f.userId, body: { amount: "100" }, get: () => f.row.requestId } as any, res as any);
+        assert.equal(res.statusCode, 503);
+        assert.equal(res.payload.code, row.code);
+        assert.equal(res.payload.success, false);
+        assert.doesNotMatch(JSON.stringify(res.payload), /invalid-private-key-test-value|Financial service temporarily unavailable/);
+      }
+    }
+    assert.doesNotMatch(JSON.stringify(logs), /invalid-private-key-test-value/);
+    assert.equal((await User.findById(f.userId).lean())?.proBalanceUnits, 100_000_000);
+    assert.equal((await Transaction.findById(f.row._id).lean())?.status, "QUOTED");
+  } finally {
+    console.error = previousLog;
+    if (previousHost === undefined) delete process.env.TRON_FULL_HOST;
+    else process.env.TRON_FULL_HOST = previousHost;
+  }
 }));

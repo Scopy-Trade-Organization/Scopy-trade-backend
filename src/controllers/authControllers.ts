@@ -1,5 +1,6 @@
 import { Request, Response } from "express";
 import bcrypt from "bcrypt";
+import { userAccessError } from "../helpers/userAccess.js";
 import User from "../models/userModel.js";
 import validator from "validator";
 import { LoginRequestBody, RegisterRequestBody } from "../types/index.js";
@@ -134,12 +135,12 @@ export const registerUser = async (
       // );
       return res.status(200).json({
         status: "success",
-        message: "Registration successful. You've been added to the waitlist.",
+        message: "Registration already exists. Email verification is required before signing in.",
         data: { email: existingUser.email, status: existingUser.status },
       });
     }
 
-    // waitlist registrations.
+    // Email verification is temporarily bypassed until delivery is available.
     const user = await User.create({
       email,
       password: hashedPassword,
@@ -147,6 +148,7 @@ export const registerUser = async (
       lastName,
       role,
       isVerified: true,
+      status: "active",
       sponsored,
       traderID:
         role === "CopyTrader" ? generateCopyTraderID() : generateProTraderID(),
@@ -163,7 +165,7 @@ export const registerUser = async (
     // Respond with success
     return res.status(201).json({
       status: "success",
-      message: "Registration successful. You've been added to the waitlist.",
+      message: "Registration successful. You can now sign in.",
       data: { email: user.email, status: user.status },
     });
   } catch (err: any) {
@@ -219,27 +221,8 @@ export const login = async (
       });
     }
 
-    if (!user.isVerified) {
-      return res.status(403).json({
-        status: "fail",
-        code: "EMAIL_NOT_VERIFIED",
-        message: "Verify your email before signing in.",
-      });
-    }
-
-    if (user.status === "suspended") {
-      return res.status(403).json({
-        status: "fail",
-        message: "Your account has been suspended. Please contact support.",
-      });
-    }
-
-    // if (!user.isVerified) {
-    //   return res.status(401).json({
-    //     status: "fail",
-    //     message: "Account not verified"
-    //   });
-    // }
+    const accessError = userAccessError(user);
+    if (accessError) return res.status(403).json(accessError);
 
     const accessToken = signAccessToken(
       user._id.toString(),
@@ -352,15 +335,12 @@ export const verifySignupOtp = async (req: Request, res: Response) => {
     }
 
     user.isVerified = true;
+    if (user.status === "pending") user.status = "active";
     await user.save();
 
-    queueEmail("welcome email failed", () =>
-      sendWelcomeEmail(
-        user.email,
-        user.firstName,
-        user.status as "active" | "waitlist",
-      ),
-    );
+    if (user.status === "active") {
+      queueEmail("welcome email failed", () => sendWelcomeEmail(user.email, user.firstName));
+    }
 
     return res.status(200).json({
       status: "success",
@@ -535,6 +515,9 @@ export const refreshToken = async (req: Request, res: Response) => {
         message: "Invalid or expired refresh token",
       });
     }
+
+    const accessError = userAccessError(user);
+    if (accessError) return res.status(403).json(accessError);
 
     const newAccessToken = signAccessToken(
       user._id.toString(),
