@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import express from "express";
 import cookieParser from "cookie-parser";
 import bcrypt from "bcrypt";
+import nodemailer from "nodemailer";
 import { registerUser, login, refreshToken, verifySignupOtp } from "../src/controllers/authControllers.js";
 import { issueOtp } from "../src/services/otpService.js";
 import { migrateUserStatuses } from "../scripts/migrate-user-statuses.js";
@@ -22,6 +23,7 @@ import { getProfitShareSummary } from "../src/services/profitSharingService.js";
 let database: MongoMemoryReplSet;
 let server: ReturnType<express.Express["listen"]>;
 let baseUrl: string;
+const sentEmails: any[] = [];
 const originalOtpSecret = process.env.OTP_SECRET, originalRefreshExpiry = process.env.JWT_REFRESH_EXPIRES_IN;
 const originalSecret = process.env.JWT_SECRET, originalExpiry = process.env.JWT_EXPIRES_IN;
 before(async () => {
@@ -32,6 +34,9 @@ before(async () => {
   process.env.JWT_REFRESH_EXPIRES_IN = "7d";
   process.env.JWT_SECRET = "trading-access-tests-only-32-character-secret";
   process.env.JWT_EXPIRES_IN = "15m";
+  process.env.SMTP_USER = "test@example.com";
+  process.env.SMTP_PASS = "test-only";
+  test.mock.method(nodemailer, "createTransport", () => ({ sendMail: async (message: any) => { sentEmails.push(message); } }) as any);
   const app = express();
   app.use(express.json(), cookieParser());
   app.post("/register", registerUser);
@@ -302,12 +307,20 @@ async function post(path: string, body: unknown, cookie = "") {
   return fetch(baseUrl + path, { method: "POST", headers: { Cookie: cookie, "Content-Type": "application/json" }, body: JSON.stringify(body) });
 }
 
-test("registration bypasses email verification and creates an active account", async () => {
+test("registration sends an OTP and requires verification before login, including repeat registration", async () => {
   const email = "status-registration@example.com", password = "StrongPassword123!";
-  const response = await post("/register", { firstName: "Test", lastName: "Trader", email, password, confirmPassword: password, role: "CopyTrader" });
+  const body = { firstName: "Test", lastName: "Trader", email, password, confirmPassword: password, role: "CopyTrader" };
+  const response = await post("/register", body);
   assert.equal(response.status, 201);
-  assert.equal((await response.json()).data.status, "active");
-  assert.equal((await User.findOne({ email }).lean())?.isVerified, true);
+  assert.equal((await response.json()).data.status, "pending");
+  assert.equal((await User.findOne({ email }).lean())?.isVerified, false);
+  assert.equal((await post("/login", { email, password })).status, 403);
+  assert.equal(sentEmails.at(-1).to, email);
+  assert.match(sentEmails.at(-1).subject, /^\d{6} is your/);
+  assert.equal((await post("/register", body)).status, 200);
+  const otp = sentEmails.at(-1).subject.slice(0, 6);
+  assert.equal((await post("/verify-signup", { email, otp: "invalid" })).status, 400);
+  assert.equal((await post("/verify-signup", { email, otp })).status, 200);
   assert.equal((await post("/login", { email, password })).status, 200);
 });
 

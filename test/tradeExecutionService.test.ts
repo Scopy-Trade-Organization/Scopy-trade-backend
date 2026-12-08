@@ -1,4 +1,4 @@
-import axios from "axios";
+import nodemailer from "nodemailer";
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import mongoose from "mongoose";
@@ -25,8 +25,9 @@ before(async () => {
   await Promise.all([Trade.init(), ExchangeConnection.init()]);
   process.env.EXCHANGE_ENCRYPTION_KEY = "1".repeat(64);
   process.env.EXCHANGE_MODE = "live";
-  for (const key of ["GMAIL_SENDER_EMAIL", "GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN"]) process.env[key] = "test-only";
-  test.mock.method(axios, "post", async () => ({ data: { access_token: "test-token", expires_in: 3600 } }));
+  process.env.SMTP_USER = "test@example.com";
+  process.env.SMTP_PASS = "test-only";
+  test.mock.method(nodemailer, "createTransport", () => ({ sendMail: async () => ({}) }) as any);
 });
 after(async () => { await new Promise(resolve => setImmediate(resolve)); await mongoose.disconnect(); await database?.stop(); });
 async function fixture(balance = "50") {

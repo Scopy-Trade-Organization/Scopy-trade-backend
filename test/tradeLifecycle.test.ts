@@ -1,6 +1,6 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import axios from "axios";
+import nodemailer from "nodemailer";
 import mongoose from "mongoose";
 import { MongoMemoryReplSet } from "mongodb-memory-server";
 import { Trade } from "../src/models/tradeModel.js";
@@ -21,8 +21,9 @@ before(async () => {
   database = await MongoMemoryReplSet.create({ replSet: { count: 1 }, instanceOpts: [{ launchTimeout: 60000 }] });
   await mongoose.connect(database.getUri());
   await Trade.init();
-  for (const key of ["GMAIL_SENDER_EMAIL", "GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN"]) process.env[key] = "test-only";
-  test.mock.method(axios, "post", async () => ({ data: { access_token: "test-token", expires_in: 3600 } }));
+  process.env.SMTP_USER = "test@example.com";
+  process.env.SMTP_PASS = "test-only";
+  test.mock.method(nodemailer, "createTransport", () => ({ sendMail: async () => ({}) }) as any);
 });
 after(async () => { await new Promise(resolve => setImmediate(resolve)); await mongoose.disconnect(); await database?.stop(); });
 

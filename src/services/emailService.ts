@@ -1,4 +1,4 @@
-import axios from "axios";
+import nodemailer from "nodemailer";
 import User from "../models/userModel.js";
 
 interface EmailMessage {
@@ -18,8 +18,6 @@ export interface TradeEmailDetails {
   tradeResult?: string | null;
 }
 
-let accessTokenCache: { token: string; expiresAt: number } | null = null;
-
 function requiredEnv(name: string): string {
   const value = process.env[name]?.trim();
   if (!value) throw new Error(`Missing required email configuration: ${name}`);
@@ -35,72 +33,37 @@ function escapeHtml(value: unknown): string {
     .replace(/'/g, "&#039;");
 }
 
-function base64Url(value: string): string {
-  return Buffer.from(value, "utf8")
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/g, "");
-}
-
-function mimeWord(value: string): string {
-  return `=?UTF-8?B?${Buffer.from(value, "utf8").toString("base64")}?=`;
-}
-
-async function getAccessToken(): Promise<string> {
-  if (accessTokenCache && accessTokenCache.expiresAt > Date.now() + 60_000) {
-    return accessTokenCache.token;
-  }
-  const { data } = await axios.post<{ access_token: string; expires_in?: number }>(
-    "https://oauth2.googleapis.com/token",
-    new URLSearchParams({
-      client_id: requiredEnv("GMAIL_CLIENT_ID"),
-      client_secret: requiredEnv("GMAIL_CLIENT_SECRET"),
-      refresh_token: requiredEnv("GMAIL_REFRESH_TOKEN"),
-      grant_type: "refresh_token",
-    }).toString(),
-    { headers: { "Content-Type": "application/x-www-form-urlencoded" } },
-  );
-  accessTokenCache = {
-    token: data.access_token,
-    expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
-  };
-  return data.access_token;
-}
-
 function renderLayout(title: string, intro: string, content: string): string {
   return `<!doctype html><html><body style="margin:0;background:#0b1020;color:#eef2ff;font-family:Arial,sans-serif"><div style="max-width:600px;margin:0 auto;padding:32px 18px"><div style="background:#151b2f;border:1px solid #29304a;border-radius:18px;padding:32px"><div style="color:#74e0b1;font-weight:800;letter-spacing:.08em;margin-bottom:24px">SCOPYTRADE</div><h1 style="font-size:26px;margin:0 0 12px">${escapeHtml(title)}</h1><p style="color:#b8bfd3;line-height:1.6;margin:0 0 22px">${escapeHtml(intro)}</p>${content}<p style="color:#737b91;font-size:12px;line-height:1.5;margin:28px 0 0">If you did not initiate this action, please secure your account and contact support.</p></div></div></body></html>`;
 }
 
 export async function sendEmail(message: EmailMessage): Promise<void> {
-  const senderEmail = requiredEnv("GMAIL_SENDER_EMAIL");
-  const senderName = process.env.GMAIL_SENDER_NAME?.trim() || "SCopyTrade";
-  const boundary = `scopy_${Date.now().toString(36)}`;
-  const raw = [
-    `From: ${mimeWord(senderName)} <${senderEmail}>`,
-    `To: ${message.to}`,
-    `Subject: ${mimeWord(message.subject)}`,
-    "MIME-Version: 1.0",
-    `Content-Type: multipart/alternative; boundary="${boundary}"`,
-    "",
-    `--${boundary}`,
-    'Content-Type: text/plain; charset="UTF-8"',
-    "Content-Transfer-Encoding: base64",
-    "",
-    Buffer.from(message.text, "utf8").toString("base64"),
-    `--${boundary}`,
-    'Content-Type: text/html; charset="UTF-8"',
-    "Content-Transfer-Encoding: base64",
-    "",
-    Buffer.from(message.html, "utf8").toString("base64"),
-    `--${boundary}--`,
-  ].join("\r\n");
-
-  await axios.post(
-    "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
-    { raw: base64Url(raw) },
-    { headers: { Authorization: `Bearer ${await getAccessToken()}` } },
-  );
+  const user = requiredEnv("SMTP_USER");
+  const pass = requiredEnv("SMTP_PASS").replace(/\s/g, "");
+  const port = Number(process.env.SMTP_PORT?.trim() || 465);
+  if (port !== 465 && port !== 587) {
+    throw new Error("SMTP_PORT must be 465 (TLS) or 587 (STARTTLS)");
+  }
+  const transporter = nodemailer.createTransport({
+    host: process.env.SMTP_HOST?.trim() || "smtp.gmail.com",
+    port,
+    secure: port === 465,
+    requireTLS: true,
+    auth: { user, pass },
+    connectionTimeout: 15_000,
+    greetingTimeout: 15_000,
+    socketTimeout: 30_000,
+  });
+  await transporter.sendMail({
+    from: {
+      name: process.env.SMTP_FROM_NAME?.trim() || "SCopyTrade",
+      address: process.env.SMTP_FROM_EMAIL?.trim() || user,
+    },
+    to: message.to,
+    subject: message.subject,
+    text: message.text,
+    html: message.html,
+  });
 }
 
 export async function sendOtpEmail(

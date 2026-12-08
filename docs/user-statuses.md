@@ -4,7 +4,7 @@
 - `active`: permitted to use the platform, including pro trade creation.
 - `suspended`: barred from authenticated platform routes, login, refresh, and new automatic copies.
 
-Registration currently bypasses email delivery and creates verified, active accounts. When signup email delivery is restored, registration should create unverified, pending accounts instead. Email verification never removes a suspension.
+Registration creates unverified, pending accounts and sends a signup code through Google SMTP. Users must verify that code before signing in. Repeating registration for an unverified account sends a new code. Email verification never removes a suspension.
 
 User discovery, copying, rank qualification, and finance eligibility use `active`. Exchange environment modes and exchange order states still use their own values, including `live` where applicable.
 

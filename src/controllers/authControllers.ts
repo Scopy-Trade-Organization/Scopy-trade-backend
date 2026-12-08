@@ -121,51 +121,48 @@ export const registerUser = async (
         });
       }
 
-      // Temporarily disabled: signup OTP generation and email delivery.
-      // const code = await issueOtp({
-      //   email: existingUser.email,
-      //   purpose: "signup",
-      //   userId: existingUser._id,
-      // });
-      // await sendOtpEmail(
-      //   existingUser.email,
-      //   existingUser.firstName,
-      //   code,
-      //   "signup",
-      // );
+      const code = await issueOtp({
+        email: existingUser.email,
+        purpose: "signup",
+        userId: existingUser._id,
+      });
+      await sendOtpEmail(
+        existingUser.email,
+        existingUser.firstName,
+        code,
+        "signup",
+      );
       return res.status(200).json({
         status: "success",
-        message: "Registration already exists. Email verification is required before signing in.",
+        message: "Registration already exists. A verification code has been sent to your email.",
         data: { email: existingUser.email, status: existingUser.status },
       });
     }
 
-    // Email verification is temporarily bypassed until delivery is available.
     const user = await User.create({
       email,
       password: hashedPassword,
       firstName,
       lastName,
       role,
-      isVerified: true,
-      status: "active",
+      isVerified: false,
+      status: "pending",
       sponsored,
       traderID:
         role === "CopyTrader" ? generateCopyTraderID() : generateProTraderID(),
     });
 
-    // Temporarily disabled: signup OTP generation and email delivery.
-    // const code = await issueOtp({
-    //   email: user.email,
-    //   purpose: "signup",
-    //   userId: user._id,
-    // });
-    // await sendOtpEmail(user.email, user.firstName, code, "signup");
+    const code = await issueOtp({
+      email: user.email,
+      purpose: "signup",
+      userId: user._id,
+    });
+    await sendOtpEmail(user.email, user.firstName, code, "signup");
 
     // Respond with success
     return res.status(201).json({
       status: "success",
-      message: "Registration successful. You can now sign in.",
+      message: "Registration successful. Verify your email with the code sent before signing in.",
       data: { email: user.email, status: user.status },
     });
   } catch (err: any) {

@@ -225,10 +225,8 @@ async function throttleOtp(userId: mongoose.Types.ObjectId) {
 }
 
 export const requestWalletOtp = handler(async (req, res) => {
-  await account(req);
-  wallet(req.body.address);
-  // Wallet email verification is temporarily disabled.
-  /*
+  const user = await account(req);
+  const address = wallet(req.body.address);
   await throttleOtp(user._id);
   const code = await issueOtp({
     email: user.email,
@@ -244,8 +242,6 @@ export const requestWalletOtp = handler(async (req, res) => {
     "Verify TRON withdrawal wallet: " + address,
   );
   res.json({ success: true, message: "Wallet verification code sent." });
-  */
-  res.json({ success: true, message: "Email verification is disabled. Save your wallet directly." });
 });
 
 export const saveWalletAddress = handler(async (req, res) => {
@@ -253,8 +249,6 @@ export const saveWalletAddress = handler(async (req, res) => {
   const address = wallet(req.body.address);
   await mongoose.connection.transaction(
     async (session) => {
-      // Wallet email OTP is temporarily disabled.
-      /*
       const valid = await consumeOtp({
         email: user.email,
         purpose: "withdrawal",
@@ -264,7 +258,6 @@ export const saveWalletAddress = handler(async (req, res) => {
       });
       if (!valid)
         throw new InputError("Invalid or expired wallet verification code.");
-      */
       const updated = await User.updateOne(
         { _id: user._id, status: "active", isVerified: true },
         {
@@ -345,8 +338,6 @@ export const requestWithdrawalQuote = handler(async (req, res) => {
     ).lean();
   }
   if (!quote) throw new Error("Withdrawal quote unavailable.");
-  // Withdrawal email OTP is temporarily disabled. Keep the server fee quote.
-  /*
   await throttleOtp(user._id);
   const code = await issueOtp({
     email: user.email,
@@ -371,10 +362,9 @@ export const requestWithdrawalQuote = handler(async (req, res) => {
       formatUsdt(quote.payoutUnits!) +
       " USDT. Unused reserve is returned to your balance after confirmation. Failed transfers may still consume network fees.",
   );
-  */
   res.json({
     success: true,
-    message: "Withdrawal fee quote ready.",
+    message: "Withdrawal fee quote ready. A verification code has been sent to your email.",
     quote: publicWithdrawal(quote),
   });
 });
@@ -422,8 +412,6 @@ export const withdrawFunds = handler(async (req, res) => {
           throw new InputError(
             "Request a new network fee quote.",
           );
-        // Withdrawal email OTP is temporarily disabled.
-        /*
         const valid = await consumeOtp({
           email: user.email,
           purpose: "withdrawal",
@@ -440,7 +428,6 @@ export const withdrawFunds = handler(async (req, res) => {
           throw new InputError(
             "Invalid or expired withdrawal verification code.",
           );
-        */
         const debited = await User.updateOne(
           {
             _id: user._id,

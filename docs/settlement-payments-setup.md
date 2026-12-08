@@ -102,10 +102,13 @@ REST override. Authentication uses `JWT_SECRET` for both token kinds; access and
 refresh tokens retain their separate types and expiration settings.
 
 Keep your existing MongoDB, authentication, encryption, and exchange settings.
-The email integration uses your existing Gmail OAuth credentials with the
-`gmail.send` scope. Reuse the credentials that already send OTP messages.
-For a new Gmail sender, follow [Google's OAuth setup](https://developers.google.com/identity/protocols/oauth2/web-server)
-and [sending guide](https://developers.google.com/workspace/gmail/api/guides/sending).
+All email uses Google SMTP. Set `SMTP_USER` to the full Gmail or Google Workspace
+address and `SMTP_PASS` to a [Google App Password](https://support.google.com/accounts/answer/185833)
+after enabling 2-Step Verification. Use `SMTP_HOST=smtp.gmail.com` and
+`SMTP_PORT=465` for TLS, or `587` for required STARTTLS. `SMTP_FROM_NAME` defaults
+to `SCopyTrade`; `SMTP_FROM_EMAIL` defaults to `SMTP_USER` and may also be a
+configured Gmail sending alias. These settings replace the old `GMAIL_*` OAuth
+variables. See `.env.example` for all email settings.
 
 `PRO_PAYOUT_LIVE_ENABLED` controls outgoing pro-trader withdrawals only. Leave it
 false until you configure `TRON_COMPANY_PRIVATE_KEY` and fund that wallet with
@@ -192,13 +195,16 @@ settlement earnings and the current withdrawable balance. `GET
 fees). Existing `earned` includes copier earnings plus credited rank bonuses;
 `available` remains an alias for the current balance. All amounts are USDT strings.
 
-Wallet and withdrawal email OTP checks and sending are temporarily commented out,
-and changing a wallet imposes no 24-hour withdrawal hold. `POST
-/api/pro-trader/dashboard/wallet` accepts `{ address }` directly. Withdrawals use
+Wallet changes and withdrawals require email OTP verification. Changing a wallet
+imposes no 24-hour withdrawal hold. Request an address-bound code through `POST
+/api/pro-trader/dashboard/wallet/request-otp` with `{ address }`, then save through
+`POST /api/pro-trader/dashboard/wallet` with `{ address, otp }`. Withdrawals use
 `POST /api/pro-trader/dashboard/withdraw/quote` with `{ amount }` and an
 `Idempotency-Key` header, followed by `POST /api/pro-trader/dashboard/withdraw`
-with the same amount and key to confirm. The old `/withdraw/request-otp` endpoint
-is a compatibility alias for quoting and sends no email. Quotes still expire,
+with `{ amount, otp }` and the same key to confirm. The quote endpoint emails a
+code bound to the wallet, amount, fee quote, and request key. The old
+`/withdraw/request-otp` endpoint is a compatibility alias that also emails a code.
+Quotes still expire,
 require the saved wallet and sufficient settled funds, and use server-calculated
 network fees. Live payout configuration is still required to send funds.
 

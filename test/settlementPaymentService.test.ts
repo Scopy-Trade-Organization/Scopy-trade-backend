@@ -2,13 +2,14 @@ import { Earning } from "../src/models/earningModel.js";
 import { drainCopyQueue } from "../src/services/automaticCopyService.js";
 import { CopyExecution, CopySubscription, CopyExecutionLock, CopyNotification } from "../src/models/copySubscriptionModel.js";
 import { executeTrade } from "../src/services/tradeExecutionService.js";
-import { getFinanceSummary, getEarnings, saveWalletAddress, withdrawFunds, requestWithdrawalQuote } from "../src/controllers/proFinanceController.js";
+import { getFinanceSummary, getEarnings, requestWalletOtp, saveWalletAddress, withdrawFunds, requestWithdrawalQuote, withdrawalOtpContext } from "../src/controllers/proFinanceController.js";
+import { issueOtp, consumeOtp } from "../src/services/otpService.js";
 import { quoteWithdrawalFee, networkFeeUnits, assertWithdrawalSize } from "../src/services/withdrawalFeeService.js";
 import { adjustProBalance } from "../src/services/proBalanceService.js";
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import mongoose from "mongoose";
-import axios from "axios";
+import nodemailer from "nodemailer";
 import { MongoMemoryReplSet } from "mongodb-memory-server";
 import { TronWeb } from "tronweb";
 import { ensureSettlement, validateSettlementReceipt, verifySettlement, scanSettlementInvoice, normalizeSettlementHash, runSettlementWorker, retrySettlementForUser, deliverSettlementEmails } from "../src/services/settlementPaymentService.js";
@@ -60,11 +61,15 @@ test("hash fallback accepts memo-less payments without wallet signatures", () =>
 });
 
 let replica: MongoMemoryReplSet;
+const sentEmails: any[] = [];
 before(async () => {
   replica = await MongoMemoryReplSet.create({ replSet: { count: 1 }, instanceOpts: [{ launchTimeout: 60_000 }] });
   await mongoose.connect(replica.getUri());
   await Promise.all([Transaction.init(), Notification.init(), Earning.init(), CopyExecution.init(), CopyExecutionLock.init(), CopyNotification.init()]);
   process.env.SYSTEM_WALLET_ADDRESS = wallet;
+  process.env.SMTP_USER = "test@example.com";
+  process.env.SMTP_PASS = "test-only";
+  test.mock.method(nodemailer, "createTransport", () => ({ sendMail: async (message: any) => { sentEmails.push(message); } }) as any);
 }, { timeout: 180_000 });
 after(async () => { await mongoose.disconnect(); await replica?.stop(); });
 
@@ -368,7 +373,7 @@ test("invoice recovery leaves later trade fees outside the fixed invoice", async
 });
 
 test("threshold crossing sends email immediately and failed delivery retries without recreating the invoice", async (t) => {
-  const envNames = ["GMAIL_SENDER_EMAIL", "GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN"];
+  const envNames = ["SMTP_USER", "SMTP_PASS"];
   const previous = envNames.map(name => process.env[name]);
   envNames.forEach(name => { process.env[name] = "test-only"; });
   t.after(() => envNames.forEach((name, i) => {
@@ -376,16 +381,13 @@ test("threshold crossing sends email immediately and failed delivery retries wit
     else process.env[name] = previous[i];
   }));
   let attempts = 0, fail = true;
-  t.mock.method(axios, "post", async (url: string, body: any) => {
-    if (url === "https://oauth2.googleapis.com/token") return { data: { access_token: "test-token", expires_in: 0 } };
-    assert.equal(url, "https://gmail.googleapis.com/gmail/v1/users/me/messages/send");
-    const message = Buffer.from(body.raw, "base64url").toString();
-    if (message.includes(Buffer.from("Profit-share settlement due").toString("base64"))) {
+  t.mock.method(nodemailer, "createTransport", () => ({ sendMail: async (message: any) => {
+    if (message.subject === "Profit-share settlement due") {
       attempts++;
       if (fail) throw new Error("Simulated email outage");
     }
-    return { data: {} };
-  });
+    return {};
+  } }) as any);
   for (const shouldFail of [true, false]) {
     fail = shouldFail;
     const userId = new mongoose.Types.ObjectId(), id = new mongoose.Types.ObjectId();
@@ -758,18 +760,35 @@ function response() {
   return { payload: undefined as any, statusCode: 200, setHeader() {}, status(code: number) { this.statusCode = code; return this; }, json(value: any) { this.payload = value; return this; } };
 }
 
-test("withdrawals without OTP reserve the gross amount once and use the server's quoted payout", async () => payoutEnvironment(async () => {
+test("verified withdrawals reserve the gross amount once and use the server's quoted payout", async () => payoutEnvironment(async () => {
   const f = await feeFixture("QUOTED", 100_000_000);
-  const req = { user: f.userId, body: { amount: "100", payoutUnits: 100_000_000, networkFeeReserveUnits: 0 }, get: () => f.row.requestId };
+  const user = (await User.findById(f.userId).lean())!;
+  const otp = await issueOtp({ email: user.email, purpose: "withdrawal", userId: f.userId, context: withdrawalOtpContext(f.row.units, f.row.address!, f.row.requestId!, f.row) });
+  const req = { user: f.userId, body: { amount: "100", otp, payoutUnits: 100_000_000, networkFeeReserveUnits: 0 }, get: () => f.row.requestId };
   await User.updateOne({ _id: f.userId }, { $set: { withdrawalAddressChangedAt: new Date() } });
   const a = response(), b = response();
-  await Promise.all([withdrawFunds(req as any, a as any), withdrawFunds(req as any, b as any)]);
+  await withdrawFunds(req as any, a as any);
+  await withdrawFunds(req as any, b as any);
   assert.equal(a.payload.success, true);
   assert.equal(b.payload.success, true);
   assert.equal((await User.findById(f.userId))?.proBalanceUnits, 0);
   assert.equal((await Transaction.findById(f.row._id))?.status, "QUEUED");
   assert.equal((await Transaction.findById(f.row._id))?.payoutUnits, 97_000_000);
   assert.equal(await Transaction.countDocuments({ userId: f.userId, type: "withdrawal", status: "QUEUED" }), 1);
+}));
+
+test("missing, incorrect, and mismatched withdrawal codes cannot reserve funds", async () => payoutEnvironment(async () => {
+  const f = await feeFixture("QUOTED", 100_000_000);
+  const user = (await User.findById(f.userId).lean())!;
+  const otp = await issueOtp({ email: user.email, purpose: "withdrawal", context: withdrawalOtpContext(f.row.units, sender, f.row.requestId!, f.row) });
+  for (const code of [undefined, "invalid", otp]) {
+    const res = response();
+    await withdrawFunds({ user: f.userId, body: { amount: "100", otp: code }, get: () => f.row.requestId } as any, res as any);
+    assert.equal(res.statusCode, 400);
+    assert.match(res.payload.message, /verification code/);
+    assert.equal((await User.findById(f.userId))?.proBalanceUnits, 100_000_000);
+    assert.equal((await Transaction.findById(f.row._id))?.status, "QUOTED");
+  }
 }));
 
 test("expired quotes and changed wallets cannot reserve funds", async () => payoutEnvironment(async () => {
@@ -795,22 +814,32 @@ test("unquoted pending withdrawals cannot broadcast at the company's expense", a
 }));
 
 
-test("wallet saves without email OTP and reports no withdrawal hold", async () => {
+test("wallet saves require an emailed OTP bound to the address and reject reuse", async () => payoutEnvironment(async () => {
   const userId = new mongoose.Types.ObjectId();
   await User.collection.insertOne({ _id: userId, email: `${userId}@example.com`, traderID: String(userId), role: "ProTrader", status: "active", isVerified: true });
   let payload: any;
   const res = { setHeader() {}, status() { return this; }, json(value: any) { payload = value; return this; } };
   await saveWalletAddress({ user: userId, body: { address: wallet }, headers: {} } as any, res as any);
+  assert.equal(payload.success, false);
+  assert.equal((await User.findById(userId).lean())?.withdrawalAddress, undefined);
+  await requestWalletOtp({ user: userId, body: { address: wallet } } as any, res as any);
+  assert.equal(payload.success, true);
+  const otp = sentEmails.at(-1).subject.slice(0, 6);
+  await saveWalletAddress({ user: userId, body: { address: sender, otp } } as any, res as any);
+  assert.equal(payload.success, false);
+  await saveWalletAddress({ user: userId, body: { address: wallet, otp }, headers: {} } as any, res as any);
   assert.equal(payload.success, true);
   const user = (await User.findById(userId).lean())!;
   assert.equal(user.withdrawalAddress, wallet);
   await getFinanceSummary({ user: userId } as any, res as any);
   assert.equal(payload.walletUnlocksAt, user.withdrawalAddressChangedAt?.toISOString());
   assert.ok(new Date(payload.walletUnlocksAt).getTime() <= Date.now());
+  await saveWalletAddress({ user: userId, body: { address: wallet, otp } } as any, res as any);
+  assert.equal(payload.success, false);
   await saveWalletAddress({ user: userId, body: { address: "invalid" }, headers: {} } as any, res as any);
   assert.equal(payload.success, false);
   assert.equal((await User.findById(userId).lean())?.withdrawalAddress, wallet);
-});
+}));
 
 test("recovery accrues historical unpaid profit and releases only confirmed settlement earnings", async () => {
   const proId = new mongoose.Types.ObjectId(), copierId = new mongoose.Types.ObjectId();
@@ -844,15 +873,19 @@ test("recovery accrues historical unpaid profit and releases only confirmed sett
 });
 
 
-test("withdrawal fee quotes do not send or require email OTP", async () => payoutEnvironment(async () => {
+test("withdrawal fee quotes send an OTP bound to the server quote", async () => payoutEnvironment(async () => {
   const f = await feeFixture("QUOTED", 100_000_000);
   await User.updateOne({ _id: f.userId }, { $set: { withdrawalAddressChangedAt: new Date() } });
   const res = response();
   await requestWithdrawalQuote({ user: f.userId, body: { amount: "100" }, get: () => f.row.requestId } as any, res as any);
   assert.equal(res.payload.success, true);
   assert.equal(res.payload.quote.payoutAmount, "97.000000");
-  assert.equal(res.payload.message, "Withdrawal fee quote ready.");
-  assert.equal((await User.findById(f.userId).lean())?.financeOtpSentAt, undefined);
+  assert.match(res.payload.message, /verification code has been sent/);
+  const user = (await User.findById(f.userId).lean())!;
+  assert.ok(user.financeOtpSentAt);
+  assert.equal(sentEmails.at(-1).to, user.email);
+  const otp = sentEmails.at(-1).subject.slice(0, 6);
+  assert.equal(await consumeOtp({ email: user.email, purpose: "withdrawal", code: otp, context: withdrawalOtpContext(f.row.units, f.row.address!, f.row.requestId!, f.row) }), true);
 }));
 
 test("withdrawal setup errors return specific codes without exposing signing keys or debiting funds", async () => payoutEnvironment(async () => {
