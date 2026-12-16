@@ -19,25 +19,161 @@ export function futuresSymbol(exchange: ExchangeId, pair: string) {
   return exchange === "okx" ? symbol.replace(/USDT$/, "-USDT-SWAP") : symbol;
 }
 
+export interface BybitAccountConfiguration {
+  exchange: "bybit";
+  symbol: string;
+  positionMode: "one_way" | "hedge" | "unknown";
+  positionIndices: number[];
+  marginMode: "isolated" | "cross" | "portfolio" | "unknown";
+  rawMarginMode: string | null;
+  unifiedMarginStatus: number | null;
+  nonUsdtCollateralCoins: Array<{
+    coin: string;
+    equity: string;
+    collateralSwitch: boolean;
+  }>;
+  checks: {
+    oneWayMode: boolean | null;
+    isolatedMargin: boolean | null;
+    singleUsdtCollateral: boolean | null;
+  };
+  missingRequirements: string[];
+}
+
 export interface FuturesContext {
   availableBalance: string;
   accountBalance: string;
   takerFeeRate: string;
   marginMode: string;
+  accountConfiguration?: BybitAccountConfiguration;
   rules: InstrumentRules;
 }
-const rejectMode = () =>
+const rejectMode = (details?: Record<string, any>) =>
   new TradeRiskError(
     "UNSUPPORTED_ACCOUNT_MODE",
     "Use a supported USDT futures account in one-way position mode. Portfolio, hedge and multi-asset modes are not supported for automatic risk management.",
+    details,
   );
 const busy = () =>
   new TradeRiskError(
     "EXISTING_EXPOSURE",
     "This symbol already has a position, entry order or protection order on the exchange. Close or cancel it before opening another Scopytrade trade.",
   );
-const unsupportedCross = () => new TradeRiskError("UNSUPPORTED_MARGIN_MODE",
-  "Liquidation safety requires isolated margin. Cross account-wide exposure cannot be verified by this planner; select isolated margin on the exchange.");
+const unsupportedCross = (details?: Record<string, any>) => new TradeRiskError("UNSUPPORTED_MARGIN_MODE",
+  "Liquidation safety requires isolated margin. Cross account-wide exposure cannot be verified by this planner; select isolated margin on the exchange.", details);
+
+function buildBybitAccountConfiguration(params: {
+  symbol: string;
+  positionIndices?: unknown[];
+  rawMarginMode?: unknown;
+  unifiedMarginStatus?: unknown;
+  accountCoins?: any[];
+}): BybitAccountConfiguration {
+  const rawPositionIndices = params.positionIndices ?? [];
+  const positionIndices = rawPositionIndices.filter(
+    (idx): idx is number => typeof idx === "number" && Number.isInteger(idx),
+  );
+  const hasMalformedOrUnexpectedPositionIdx =
+    rawPositionIndices.length > 0 &&
+    rawPositionIndices.some((idx) => idx !== 0 && idx !== 1 && idx !== 2);
+  const positionMode: BybitAccountConfiguration["positionMode"] =
+    rawPositionIndices.length === 0 || hasMalformedOrUnexpectedPositionIdx
+      ? "unknown"
+      : positionIndices.some((idx) => idx === 1 || idx === 2)
+        ? "hedge"
+        : "one_way";
+
+  const rawMarginMode =
+    typeof params.rawMarginMode === "string" && params.rawMarginMode.trim()
+      ? params.rawMarginMode.trim()
+      : null;
+  const marginMode: BybitAccountConfiguration["marginMode"] =
+    rawMarginMode === "ISOLATED_MARGIN"
+      ? "isolated"
+      : rawMarginMode === "REGULAR_MARGIN"
+        ? "cross"
+        : rawMarginMode === "PORTFOLIO_MARGIN"
+          ? "portfolio"
+          : "unknown";
+
+  const unifiedMarginStatus =
+    typeof params.unifiedMarginStatus === "number" &&
+    Number.isFinite(params.unifiedMarginStatus)
+      ? params.unifiedMarginStatus
+      : null;
+
+  const hasAccountCoins = Array.isArray(params.accountCoins);
+  const nonUsdtCollateralCoins = hasAccountCoins
+    ? params.accountCoins!
+        .filter(
+          (c) =>
+            c &&
+            c.coin !== "USDT" &&
+            Boolean(c.collateralSwitch) &&
+            decimal(c.equity, "Collateral equity", true).gt(0),
+        )
+        .map((c) => ({
+          coin: String(c.coin),
+          equity: String(c.equity),
+          collateralSwitch: Boolean(c.collateralSwitch),
+        }))
+    : [];
+
+  const checks: BybitAccountConfiguration["checks"] = {
+    oneWayMode: positionMode === "unknown" ? null : positionMode === "one_way",
+    isolatedMargin:
+      rawMarginMode === null ? null : rawMarginMode === "ISOLATED_MARGIN",
+    singleUsdtCollateral: hasAccountCoins
+      ? nonUsdtCollateralCoins.length === 0
+      : null,
+  };
+
+  const missingRequirements: string[] = [];
+  if (positionMode === "hedge") {
+    missingRequirements.push(
+      "Position mode is Hedge Mode (positionIdx 1 or 2); switch to One-Way Mode for this contract in Bybit.",
+    );
+  } else if (hasMalformedOrUnexpectedPositionIdx) {
+    missingRequirements.push(
+      "Bybit returned an unrecognized or missing positionIdx; position mode could not be verified.",
+    );
+  }
+  if (rawMarginMode === "REGULAR_MARGIN") {
+    missingRequirements.push(
+      "Margin mode is Cross Margin (REGULAR_MARGIN); switch to Isolated Margin (ISOLATED_MARGIN) in Bybit.",
+    );
+  } else if (rawMarginMode === "PORTFOLIO_MARGIN") {
+    missingRequirements.push(
+      "Margin mode is Portfolio Margin (PORTFOLIO_MARGIN); switch to Isolated Margin (ISOLATED_MARGIN) in Bybit.",
+    );
+  } else if (rawMarginMode !== null && rawMarginMode !== "ISOLATED_MARGIN") {
+    missingRequirements.push(
+      `Margin mode is ${rawMarginMode}; switch to Isolated Margin (ISOLATED_MARGIN) in Bybit.`,
+    );
+  } else if (rawMarginMode === null && hasAccountCoins) {
+    missingRequirements.push(
+      "Bybit account margin mode could not be verified; ensure Unified Trading Account is set to Isolated Margin.",
+    );
+  }
+  if (nonUsdtCollateralCoins.length > 0) {
+    missingRequirements.push(
+      `Disable multi-asset collateral (collateralSwitch) or clear non-USDT balances for: ${nonUsdtCollateralCoins.map((c) => `${c.coin} (equity: ${c.equity})`).join(", ")}.`,
+    );
+  }
+
+  return {
+    exchange: "bybit",
+    symbol: params.symbol,
+    positionMode,
+    positionIndices,
+    marginMode,
+    rawMarginMode,
+    unifiedMarginStatus,
+    nonUsdtCollateralCoins,
+    checks,
+    missingRequirements,
+  };
+}
 function array(value: any, name: string): any[] {
   if (!Array.isArray(value))
     throw new TradeRiskError(
@@ -54,7 +190,7 @@ export async function assertSymbolFree(
   exchange: ExchangeId,
   api: ExchangeRequest,
   symbol: string,
-) {
+): Promise<{ positionIndices?: unknown[] }> {
   if (exchange === "bybit") {
     const [positions, orders] = await Promise.all([
       api("GET", "/v5/position/list", { category: "linear", symbol }),
@@ -66,12 +202,21 @@ export async function assertSymbolFree(
       }),
     ]);
     const rows = array(positions.result?.list, "Bybit positions");
-    if (rows.some((p) => p.positionIdx !== 0)) throw rejectMode();
+    const positionIndices = rows.map((p) => p?.positionIdx);
+    if (rows.some((p) => p.positionIdx !== 0)) {
+      throw rejectMode({
+        accountConfiguration: buildBybitAccountConfiguration({
+          symbol,
+          positionIndices,
+        }),
+      });
+    }
     if (
       rows.some((p) => decimal(p.size, "Position size", true).gt(0)) ||
       array(orders.result?.list, "Bybit orders").length
     )
       throw busy();
+    return { positionIndices };
   } else if (exchange === "okx") {
     const [positions, orders, stops, oco] = await Promise.all([
       api("GET", "/api/v5/account/positions", { instId: symbol }),
@@ -108,11 +253,13 @@ export async function assertSymbolFree(
     if (orders.data?.cursor && !pending.length) throw new TradeRiskError("INVALID_EXCHANGE_RESPONSE", "Bitget UTA returned an incomplete open-order page.");
     if (rows.some(p => decimal(p.total, "Position size", true).gt(0)) || pending.length || stops.length) throw busy();
   }
+  return {};
 }
 
 async function bybitContext(
   api: ExchangeRequest,
   symbol: string,
+  positionIndices?: unknown[],
 ): Promise<FuturesContext> {
   const [instrument, wallet, settings, fees, limits] = await Promise.all([
     api("GET", "/v5/market/instruments-info", { category: "linear", symbol }),
@@ -140,9 +287,16 @@ async function bybitContext(
   if (riskRows[0]?.isLowestRisk !== 1) throw new TradeRiskError("LIQUIDATION_UNVERIFIABLE", "Bybit did not return the lowest maintenance tier; liquidation cannot be verified.");
   const account = wallet.result?.list?.[0],
     mode = settings.result?.marginMode;
+  const accountConfiguration = buildBybitAccountConfiguration({
+    symbol,
+    ...(positionIndices ? { positionIndices } : {}),
+    rawMarginMode: mode,
+    unifiedMarginStatus: settings.result?.unifiedMarginStatus,
+    ...(Array.isArray(account?.coin) ? { accountCoins: account.coin } : {}),
+  });
   if (!account || !["REGULAR_MARGIN", "ISOLATED_MARGIN"].includes(mode))
-    throw rejectMode();
-  if (mode !== "ISOLATED_MARGIN") throw unsupportedCross();
+    throw rejectMode({ accountConfiguration });
+  if (mode !== "ISOLATED_MARGIN") throw unsupportedCross({ accountConfiguration });
   // A single USDT collateral pool makes USD/USDT available margin unambiguous.
   if (
     array(account.coin, "Bybit balances").some(
@@ -152,7 +306,7 @@ async function bybitContext(
         decimal(c.equity, "Collateral equity", true).gt(0),
     )
   )
-    throw rejectMode();
+    throw rejectMode({ accountConfiguration });
   const coin = account.coin.find((c: any) => c.coin === "USDT");
   if (!coin)
     throw new TradeRiskError(
@@ -188,6 +342,7 @@ async function bybitContext(
       true,
     ),
     marginMode: mode === "ISOLATED_MARGIN" ? "isolated" : "cross",
+    accountConfiguration,
     rules: {
       symbol,
       quantityStep: amount(info.lotSizeFilter?.qtyStep, "Quantity step"),
@@ -387,9 +542,9 @@ export async function getFuturesContext(
 ) {
   if (!["bybit", "okx", "bitget"].includes(exchange)) throw new TradeRiskError("UNSUPPORTED_EXCHANGE", "Exchange is not supported for futures planning.");
   const symbol = futuresSymbol(exchange, pair);
-  await assertSymbolFree(exchange, request, symbol);
+  const symbolFree = await assertSymbolFree(exchange, request, symbol);
   return exchange === "bybit"
-    ? bybitContext(request, symbol)
+    ? bybitContext(request, symbol, symbolFree?.positionIndices)
     : exchange === "okx"
       ? okxContext(request, symbol)
       : bitgetContext(request, symbol);

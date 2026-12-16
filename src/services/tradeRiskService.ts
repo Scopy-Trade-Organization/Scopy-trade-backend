@@ -3,7 +3,7 @@ import { MAX_RISK_PERCENT } from "../constants.js";
 
 export const D = Decimal.clone({ precision: 50, rounding: Decimal.ROUND_DOWN });
 export class TradeRiskError extends Error {
-  constructor(public code: string, message: string) { super(message); }
+  constructor(public code: string, message: string, public details?: Record<string, any>) { super(message); }
 }
 export interface MarginTier {
   maximumNotional?: string;

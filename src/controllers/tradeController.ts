@@ -394,6 +394,9 @@ export async function previewTradeWithDependencies(req: Request, res: Response, 
         leverage: sizing.leverage,
         initialMargin: sizing.initialMargin,
         marginMode: context.marginMode,
+        ...(context.accountConfiguration
+          ? { accountConfiguration: context.accountConfiguration }
+          : {}),
         sizing,
         deviation,
         maxDeviation,
@@ -401,7 +404,14 @@ export async function previewTradeWithDependencies(req: Request, res: Response, 
       },
     });
   } catch (err) {
-    if (err instanceof TradeRiskError) return res.status(err.code === "EXCHANGE_UNAVAILABLE" ? 502 : err.code === "ENTRY_DEVIATION" ? 409 : 422).json({ success: false, code: err.code, message: err.message });
+    if (err instanceof TradeRiskError) return res.status(err.code === "EXCHANGE_UNAVAILABLE" ? 502 : err.code === "ENTRY_DEVIATION" ? 409 : 422).json({
+      success: false,
+      code: err.code,
+      message: err.message,
+      ...(err.details?.accountConfiguration
+        ? { accountConfiguration: err.details.accountConfiguration }
+        : {}),
+    });
     return res.status(502).json({ success: false, code: "PREVIEW_UNAVAILABLE", message: "Could not verify the exchange balance, rules or market data. No trade was prepared." });
   }
 }

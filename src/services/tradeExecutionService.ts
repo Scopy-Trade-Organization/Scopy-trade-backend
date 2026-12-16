@@ -351,7 +351,14 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
       return tradeOutcome(502, { success: false, message: safeMessage, code: rejected ? err.code : "ORDER_REVIEW_REQUIRED",
         tradeId: String(attempt._id), clientOrderId: attempt.exchangeClientOrderId });
     }
-    if (err instanceof TradeRiskError) return tradeOutcome(err.code === "EXCHANGE_UNAVAILABLE" ? 502 : err.code === "ENTRY_DEVIATION" ? 409 : 422, { success: false, code: err.code, message: err.message });
+    if (err instanceof TradeRiskError) return tradeOutcome(err.code === "EXCHANGE_UNAVAILABLE" ? 502 : err.code === "ENTRY_DEVIATION" ? 409 : 422, {
+      success: false,
+      code: err.code,
+      message: err.message,
+      ...(err.details?.accountConfiguration
+        ? { accountConfiguration: err.details.accountConfiguration }
+        : {}),
+    });
     return tradeOutcome(503, { success: false, message: "Trade preparation is unavailable. Check the connected futures account and try again." });
   } finally {
     if (lockedConnectionId && lockToken) await ExchangeConnection.updateOne({ _id: lockedConnectionId, executionLockToken: lockToken },
