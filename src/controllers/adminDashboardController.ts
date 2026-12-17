@@ -765,3 +765,152 @@ export const getBybitAccountDiagnosticsWithDependencies = async (
     });
   }
 };
+
+const VALID_EXCHANGES = new Set<ExchangeId>(["bybit", "okx", "bitget"]);
+
+export const listExchangeConnections = async (req: Request, res: Response) => {
+  if (!req.admin) {
+    return res.status(401).json({
+      success: false,
+      message: "Administrator authentication required.",
+    });
+  }
+
+  const filter: Record<string, unknown> = {};
+
+  const rawExchange = typeof req.query.exchange === "string" ? req.query.exchange.trim().toLowerCase() : "";
+  if (rawExchange) {
+    if (!VALID_EXCHANGES.has(rawExchange as ExchangeId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid exchange filter.",
+      });
+    }
+    filter.exchange = rawExchange;
+  }
+
+  const rawUserId = typeof req.query.userId === "string" ? req.query.userId.trim() : "";
+  if (rawUserId) {
+    if (!mongoose.isValidObjectId(rawUserId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid userId filter.",
+      });
+    }
+    filter.userId = rawUserId;
+  }
+
+  const rawIsActive =
+    typeof req.query.isActive === "string"
+      ? req.query.isActive.trim().toLowerCase()
+      : typeof req.query.active === "string"
+        ? req.query.active.trim().toLowerCase()
+        : "";
+  if (rawIsActive) {
+    if (rawIsActive !== "true" && rawIsActive !== "false") {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid isActive filter.",
+      });
+    }
+    filter.isActive = rawIsActive === "true";
+  }
+
+  const parsePositiveIntParam = (
+    value: unknown,
+    defaultValue: number,
+    name: string,
+  ): { ok: true; value: number } | { ok: false; message: string } => {
+    if (value === undefined) return { ok: true, value: defaultValue };
+    if (typeof value !== "string") {
+      return { ok: false, message: `Invalid ${name} parameter.` };
+    }
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return { ok: false, message: `Invalid ${name} parameter.` };
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      return { ok: false, message: `Invalid ${name} parameter.` };
+    }
+    return { ok: true, value: parsed };
+  };
+
+  const pageParsed = parsePositiveIntParam(req.query.page, 1, "page");
+  if (!pageParsed.ok) {
+    return res.status(400).json({ success: false, message: pageParsed.message });
+  }
+
+  const limitParsed = parsePositiveIntParam(req.query.limit, 20, "limit");
+  if (!limitParsed.ok) {
+    return res.status(400).json({ success: false, message: limitParsed.message });
+  }
+
+  const requestedPage = pageParsed.value;
+  const limit = limitParsed.value;
+  if (limit > 100) {
+    return res.status(400).json({
+      success: false,
+      message: "Limit must be between 1 and 100.",
+    });
+  }
+  if (!Number.isSafeInteger((requestedPage - 1) * limit)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid page parameter.",
+    });
+  }
+
+  try {
+    const total = await ExchangeConnection.countDocuments(filter);
+    const pages = Math.max(1, Math.ceil(total / limit));
+    const page = Math.min(requestedPage, pages);
+
+    const connections = await ExchangeConnection.find(filter)
+      .select("_id userId exchange label isActive createdAt")
+      .sort({ createdAt: -1, _id: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .populate({ path: "userId", select: "firstName lastName email" })
+      .lean();
+
+    const exchanges = connections.map((conn: any) => {
+      const populatedUser =
+        conn.userId && typeof conn.userId === "object" && "_id" in conn.userId
+          ? conn.userId
+          : null;
+      const userId = populatedUser ? String(populatedUser._id) : String(conn.userId);
+      const traderName = populatedUser
+        ? [populatedUser.firstName, populatedUser.lastName].filter(Boolean).join(" ").trim() || null
+        : null;
+      const traderEmail = populatedUser?.email ?? null;
+
+      return {
+        connectionId: String(conn._id),
+        userId,
+        traderName,
+        traderEmail,
+        exchange: conn.exchange,
+        label: conn.label ?? "",
+        isActive: Boolean(conn.isActive),
+        createdAt: conn.createdAt,
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Exchange connections retrieved successfully",
+      exchanges,
+      page,
+      limit,
+      total,
+      pages,
+    });
+  } catch (error) {
+    console.error("Error listing exchange connections:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Internal server error",
+    });
+  }
+};
