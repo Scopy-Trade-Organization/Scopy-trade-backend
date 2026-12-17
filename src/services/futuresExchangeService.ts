@@ -1,3 +1,5 @@
+import mongoose from "mongoose";
+import AuditLog from "../models/auditLogModel.js";
 import { BITGET_CATEGORY, bitgetList, bitgetPositions, bitgetStrategies, bitgetSymbolSettings, bitgetAvailableBalance } from "./bitgetUtaService.js";
 import type { ExchangeId, RawCredentials } from "../types/index.js";
 import { exchangeApi, type ExchangeRequest } from "./exchangeApiService.js";
@@ -670,4 +672,62 @@ export async function refreshAvailableFuturesBalance(
   const settings = await request("GET", "/api/v3/account/settings");
   bitgetSymbolSettings(settings.data, context.rules.symbol);
   return bitgetAvailableBalance(request, context.rules.symbol);
+}
+
+const BYBIT_DIAGNOSTIC_AUDIT_ACTION = "Bybit Account Configuration Rejected";
+const BYBIT_DIAGNOSTIC_DEDUP_MS = 5 * 60_000;
+
+export async function recordBybitConfigurationDiagnosticAudit(params: {
+  userId: mongoose.Types.ObjectId;
+  exchangeConnectionId: mongoose.Types.ObjectId | string;
+  source: "executeTrade" | "previewTrade";
+  error: TradeRiskError;
+}): Promise<void> {
+  const accountConfiguration = params.error.details?.accountConfiguration;
+  if (!accountConfiguration) return;
+
+  try {
+    const connectionObjectId = mongoose.isValidObjectId(params.exchangeConnectionId)
+      ? new mongoose.Types.ObjectId(String(params.exchangeConnectionId))
+      : undefined;
+    const recent = connectionObjectId
+      ? await AuditLog.findOne({
+          userId: params.userId,
+          targetId: connectionObjectId,
+          action: BYBIT_DIAGNOSTIC_AUDIT_ACTION,
+          timestamp: { $gte: new Date(Date.now() - BYBIT_DIAGNOSTIC_DEDUP_MS) },
+        })
+          .sort({ timestamp: -1 })
+          .select("details")
+          .lean()
+      : null;
+
+    const recentDetails = recent?.details as Record<string, any> | undefined;
+    if (
+      recentDetails &&
+      recentDetails.errorCode === params.error.code &&
+      JSON.stringify(recentDetails.accountConfiguration) ===
+        JSON.stringify(accountConfiguration)
+    ) {
+      return;
+    }
+
+    await AuditLog.create({
+      userId: params.userId,
+      action: BYBIT_DIAGNOSTIC_AUDIT_ACTION,
+      ...(connectionObjectId
+        ? { targetId: connectionObjectId, targetType: "ExchangeConnection" }
+        : {}),
+      timestamp: new Date(),
+      details: {
+        exchangeConnectionId: String(params.exchangeConnectionId),
+        source: params.source,
+        errorCode: params.error.code,
+        message: params.error.message,
+        accountConfiguration,
+      },
+    });
+  } catch {
+    // Non-blocking: diagnostic audit persistence must never alter trade responses.
+  }
 }

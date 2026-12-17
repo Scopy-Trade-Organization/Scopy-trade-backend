@@ -8,6 +8,11 @@ import { withCurrentMarketPrices } from "../services/tradeMarketPriceService.js"
 import { queueAccountStatusEmail } from "../services/emailService.js";
 import { SUPPORTED_PAIRS } from "../constants.js";
 import { auditLogQuery } from "../helpers/auditLogQuery.js";
+import { ExchangeConnection } from "../models/exchangeConnectionModel.js";
+import { decryptCredentials } from "../services/exchangeConnectionService.js";
+import { getFuturesContext } from "../services/futuresExchangeService.js";
+import { TradeRiskError } from "../services/tradeRiskService.js";
+import { ExchangeId } from "../types/index.js";
 
 const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -629,6 +634,131 @@ export const fetchAuditLogs = async (req: Request, res: Response) => {
     });
   } catch (error) {
     console.error("Error fetching audit logs:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Internal server error",
+    });
+  }
+};
+
+export interface AdminBybitDiagnosticsDependencies {
+  getFuturesContext?: typeof getFuturesContext;
+}
+
+export const getBybitAccountDiagnostics = async (req: Request, res: Response) => {
+  return getBybitAccountDiagnosticsWithDependencies(req, res);
+};
+
+export const getBybitAccountDiagnosticsWithDependencies = async (
+  req: Request,
+  res: Response,
+  dependencies: AdminBybitDiagnosticsDependencies = {},
+) => {
+  if (!req.admin) {
+    return res.status(401).json({
+      success: false,
+      message: "Administrator authentication required.",
+    });
+  }
+
+  const connectionId = String(req.params.connectionId ?? "");
+  if (!mongoose.isValidObjectId(connectionId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid exchange connection ID.",
+    });
+  }
+
+  const rawPair = typeof req.query.pair === "string" && req.query.pair.trim()
+    ? req.query.pair.trim()
+    : "BTCUSDT";
+  const normalizedPair = rawPair.toUpperCase().replace(/[/-]/g, "");
+  if (!SUPPORTED_PAIRS.includes(normalizedPair as any)) {
+    return res.status(422).json({
+      success: false,
+      code: "UNSUPPORTED_INSTRUMENT",
+      message: `Trading pair "${rawPair}" is not currently supported.`,
+    });
+  }
+
+  try {
+    const connection = await ExchangeConnection.findById(connectionId).lean();
+    if (!connection) {
+      return res.status(404).json({
+        success: false,
+        message: "Exchange connection not found.",
+      });
+    }
+
+    if (connection.exchange !== "bybit") {
+      return res.status(422).json({
+        success: false,
+        code: "UNSUPPORTED_EXCHANGE",
+        message: "Bybit diagnostics are only supported for Bybit connections.",
+      });
+    }
+
+    if (!connection.isActive) {
+      return res.status(409).json({
+        success: false,
+        message: "Exchange connection is inactive.",
+      });
+    }
+
+    if (!connection.encryptedApiKey || !connection.encryptedApiSecret) {
+      return res.status(422).json({
+        success: false,
+        message: "Exchange connection credentials are incomplete.",
+      });
+    }
+
+    const rawCreds = decryptCredentials({
+      exchange: connection.exchange as ExchangeId,
+      apiKey: connection.encryptedApiKey,
+      apiSecret: connection.encryptedApiSecret,
+      ...(connection.encryptedPassphrase
+        ? { passphrase: connection.encryptedPassphrase }
+        : {}),
+    });
+
+    try {
+      const context = await (dependencies.getFuturesContext ?? getFuturesContext)(
+        "bybit",
+        rawCreds,
+        normalizedPair,
+      );
+      return res.status(200).json({
+        success: true,
+        connectionId: String(connection._id),
+        userId: String(connection.userId),
+        exchange: "bybit",
+        pair: normalizedPair,
+        compatible: true,
+        errorCode: null,
+        message: "Bybit account configuration is compatible.",
+        accountConfiguration: context.accountConfiguration ?? null,
+      });
+    } catch (err) {
+      if (err instanceof TradeRiskError) {
+        return res.status(200).json({
+          success: true,
+          connectionId: String(connection._id),
+          userId: String(connection.userId),
+          exchange: "bybit",
+          pair: normalizedPair,
+          compatible: false,
+          errorCode: err.code,
+          message: err.message,
+          accountConfiguration: err.details?.accountConfiguration ?? null,
+        });
+      }
+      return res.status(502).json({
+        success: false,
+        code: "DIAGNOSTICS_UNAVAILABLE",
+        message: "Could not retrieve Bybit account diagnostics.",
+      });
+    }
+  } catch {
     return res.status(500).json({
       success: false,
       message: "Internal server error",
