@@ -1,7 +1,7 @@
 import { planTrade } from "./tradePlanningService.js";
 import { prepareBitgetPair } from "./bitgetSetupService.js";
 import { TradeRiskError, D } from "./tradeRiskService.js";
-import { getFuturesContext, configureLeverage, refreshAvailableFuturesBalance } from "./futuresExchangeService.js";
+import { getFuturesContext, configureLeverage, refreshAvailableFuturesBalance, recordBybitConfigurationDiagnosticAudit } from "./futuresExchangeService.js";
 import { verifyOrRecoverProtection, ProtectionFailure } from "./tradeProtectionService.js";
 import { processTradeClose } from "./profitSharingService.js";
 import { unfilledTradeFilter } from "./tradeFillService.js";
@@ -351,7 +351,24 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
       return tradeOutcome(502, { success: false, message: safeMessage, code: rejected ? err.code : "ORDER_REVIEW_REQUIRED",
         tradeId: String(attempt._id), clientOrderId: attempt.exchangeClientOrderId });
     }
-    if (err instanceof TradeRiskError) return tradeOutcome(err.code === "EXCHANGE_UNAVAILABLE" ? 502 : err.code === "ENTRY_DEVIATION" ? 409 : 422, { success: false, code: err.code, message: err.message });
+    if (err instanceof TradeRiskError) {
+      if (err.details?.accountConfiguration && (lockedConnectionId || body.exchangeConnectionId)) {
+        await recordBybitConfigurationDiagnosticAudit({
+          userId,
+          exchangeConnectionId: String(lockedConnectionId || body.exchangeConnectionId),
+          source: "executeTrade",
+          error: err,
+        });
+      }
+      return tradeOutcome(err.code === "EXCHANGE_UNAVAILABLE" ? 502 : err.code === "ENTRY_DEVIATION" ? 409 : 422, {
+        success: false,
+        code: err.code,
+        message: err.message,
+        ...(err.details?.accountConfiguration
+          ? { accountConfiguration: err.details.accountConfiguration }
+          : {}),
+      });
+    }
     return tradeOutcome(503, { success: false, message: "Trade preparation is unavailable. Check the connected futures account and try again." });
   } finally {
     if (lockedConnectionId && lockToken) await ExchangeConnection.updateOne({ _id: lockedConnectionId, executionLockToken: lockToken },

@@ -17,6 +17,7 @@ import tradeRouter from "./routes/tradeRoutes.js";
 import adminAuthRouter from "./routes/adminAuthRoutes.js";
 import { sanitize } from "./middleware/mongodbSantizer.js";
 import { csrfProtection } from "./middleware/csrfProtection.js";
+import { createCorsOptions } from "./middleware/corsConfig.js";
 import proTraderDashboardRouter from "./routes/proTraderDashboardRoutes.js";
 import copyTraderDashboardRouter from "./routes/copyTraderDashboardRoutes.js";
 // import "./config/passport.js";
@@ -30,12 +31,6 @@ const limiter = rateLimit({
   standardHeaders: "draft-8",
   legacyHeaders: false,
 });
-
-const allowedOrigins = [
-  process.env.FRONTEND_URL,
-  "https://www.scopytrade.com",
-  process.env.FRONTEND_LOCALHOST,
-].filter(Boolean) as string[];
 
 const app = express();
 const server = createServer(app);
@@ -68,18 +63,7 @@ process.on("SIGTERM", gracefulShutdown);
 process.on("SIGINT", gracefulShutdown);
 
 // Middleware
-app.use(
-  cors({
-    origin(origin, callback) {
-      if (!origin || allowedOrigins.includes(origin))
-        return callback(null, true);
-      return callback(new Error("CORS origin denied"));
-    },
-    credentials: true,
-    methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "X-CSRF-Token", "Idempotency-Key"],
-  }),
-);
+app.use(cors(createCorsOptions()));
 
 app.set("trust proxy", 1);
 
