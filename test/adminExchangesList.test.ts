@@ -179,3 +179,76 @@ test("listExchangeConnections applies filters, pagination, and sanitizes credent
   assert.ok(!serialized.includes("hashed-password-secret"));
   assert.ok(!serialized.includes("sensitive-raw-data"));
 });
+
+test("listExchangeConnections uses default page=1 and limit=20 when omitted and clamps page exceeding total pages", async t => {
+  const adminId = new mongoose.Types.ObjectId();
+  let capturedSkip = -1;
+  let capturedLimit = -1;
+
+  t.mock.method(ExchangeConnection, "countDocuments", async () => 25);
+  t.mock.method(ExchangeConnection, "find", () => ({
+    select() { return this; },
+    sort() { return this; },
+    skip(n: number) { capturedSkip = n; return this; },
+    limit(n: number) { capturedLimit = n; return this; },
+    populate() { return this; },
+    lean: async () => [],
+  }) as any);
+
+  const defaultRes = createMockRes();
+  await listExchangeConnections({ admin: adminId, query: {} } as any, defaultRes as any);
+  assert.equal(defaultRes.statusCode, 200);
+  assert.equal(defaultRes.body.page, 1);
+  assert.equal(defaultRes.body.limit, 20);
+  assert.equal(defaultRes.body.pages, 2);
+  assert.equal(capturedSkip, 0);
+  assert.equal(capturedLimit, 20);
+
+  const clampedRes = createMockRes();
+  await listExchangeConnections({ admin: adminId, query: { page: "99", limit: "10" } } as any, clampedRes as any);
+  assert.equal(clampedRes.statusCode, 200);
+  assert.equal(clampedRes.body.page, 3);
+  assert.equal(clampedRes.body.pages, 3);
+  assert.equal(capturedSkip, 20);
+  assert.equal(capturedLimit, 10);
+});
+
+test("listExchangeConnections rejects fractional, non-numeric, Infinity, non-positive, and >100 pagination with 400 before querying MongoDB", async t => {
+  const adminId = new mongoose.Types.ObjectId();
+  let dbCalled = false;
+
+  t.mock.method(ExchangeConnection, "countDocuments", async () => {
+    dbCalled = true;
+    return 0;
+  });
+  t.mock.method(ExchangeConnection, "find", () => {
+    dbCalled = true;
+    return {} as any;
+  });
+
+  const invalidQueries = [
+    { page: "1.5" },
+    { limit: "2.5" },
+    { page: "Infinity" },
+    { limit: "Infinity" },
+    { page: "abc" },
+    { limit: "abc" },
+    { page: "0" },
+    { page: "-1" },
+    { limit: "0" },
+    { limit: "-5" },
+    { limit: "101" },
+    { page: "" },
+    { limit: "" },
+    { page: ["1", "2"] },
+  ];
+
+  for (const query of invalidQueries) {
+    const res = createMockRes();
+    await listExchangeConnections({ admin: adminId, query } as any, res as any);
+    assert.equal(res.statusCode, 400, `Expected 400 for query ${JSON.stringify(query)}, got ${res.statusCode}`);
+    assert.equal(res.body.success, false);
+  }
+
+  assert.equal(dbCalled, false, "MongoDB must not be queried on invalid pagination parameters");
+});

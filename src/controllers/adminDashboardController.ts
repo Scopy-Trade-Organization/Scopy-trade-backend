@@ -816,8 +816,50 @@ export const listExchangeConnections = async (req: Request, res: Response) => {
     filter.isActive = rawIsActive === "true";
   }
 
-  const requestedPage = Math.max(Number(req.query.page) || 1, 1);
-  const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 100);
+  const parsePositiveIntParam = (
+    value: unknown,
+    defaultValue: number,
+    name: string,
+  ): { ok: true; value: number } | { ok: false; message: string } => {
+    if (value === undefined) return { ok: true, value: defaultValue };
+    if (typeof value !== "string") {
+      return { ok: false, message: `Invalid ${name} parameter.` };
+    }
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return { ok: false, message: `Invalid ${name} parameter.` };
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      return { ok: false, message: `Invalid ${name} parameter.` };
+    }
+    return { ok: true, value: parsed };
+  };
+
+  const pageParsed = parsePositiveIntParam(req.query.page, 1, "page");
+  if (!pageParsed.ok) {
+    return res.status(400).json({ success: false, message: pageParsed.message });
+  }
+
+  const limitParsed = parsePositiveIntParam(req.query.limit, 20, "limit");
+  if (!limitParsed.ok) {
+    return res.status(400).json({ success: false, message: limitParsed.message });
+  }
+
+  const requestedPage = pageParsed.value;
+  const limit = limitParsed.value;
+  if (limit > 100) {
+    return res.status(400).json({
+      success: false,
+      message: "Limit must be between 1 and 100.",
+    });
+  }
+  if (!Number.isSafeInteger((requestedPage - 1) * limit)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid page parameter.",
+    });
+  }
 
   try {
     const total = await ExchangeConnection.countDocuments(filter);
