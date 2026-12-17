@@ -6,6 +6,7 @@ import "dotenv/config";
 import app, { initializeTradeMonitoring, server } from "./app.js";
 import mongoose from "mongoose";
 import type { Request, Response } from "express";
+import { globalErrorHandler } from "./middleware/corsConfig.js";
 
 const PORT = process.env.PORT || 3000;
 const MONGO_URI = process.env.MONGO_URI;
@@ -33,14 +34,7 @@ app.get("/api", (req: Request, res: Response) => {
   res.json({ message: "Hello from Express API!" });
 });
 
-app.use((err: any, req: any, res: any, _next: any) => {
-  console.error("Unhandled request error", { method: req.method, path: req.originalUrl, name: err?.name });
-  const status = err?.type === "entity.too.large" ? 413 : 500;
-  res.status(status).json({
-    status: "error",
-    message: status === 413 ? "Request body is too large" : "Internal Server Error",
-  });
-});
+app.use(globalErrorHandler);
 
 // Use HTTP server (not app) to support WebSocket upgrades
 server.listen(PORT, () => {
