@@ -276,7 +276,51 @@ test("getBybitAccountDiagnostics returns sanitized compatible, incompatible, and
   assert.equal(okRes.body.accountConfiguration.checks.oneWayMode, true);
   assert.equal(okRes.body.accountConfiguration.checks.isolatedMargin, true);
   assert.equal(okRes.body.accountConfiguration.checks.singleUsdtCollateral, true);
+  assert.equal(okRes.body.accountConfiguration.checks.usdtBalanceAvailable, true);
+  assert.equal(okRes.body.accountConfiguration.compatibility.accountCompatible, true);
+  assert.equal(okRes.body.accountConfiguration.compatibility.tradeReady, true);
   assertNoSensitiveCredentials(okRes.body);
+
+  // 1b. Compatible Isolated + One-Way + non-USDT collateral enabled
+  mockBybitEndpoints(t, {
+    positions: [{ positionIdx: 0, size: "0" }],
+    marginMode: "ISOLATED_MARGIN",
+    unifiedMarginStatus: 5,
+    coins: [
+      {
+        coin: "USDT",
+        equity: "1000",
+        walletBalance: "1000",
+        totalPositionIM: "0",
+        totalOrderIM: "0",
+        locked: "0",
+        collateralSwitch: true,
+      },
+      {
+        coin: "BTC",
+        equity: "0.5",
+        walletBalance: "0.5",
+        collateralSwitch: true,
+      },
+    ],
+  });
+  const multiAssetRes = createMockRes();
+  await getBybitAccountDiagnosticsWithDependencies(
+    { admin: adminId, params: { connectionId: String(connectionId) }, query: {} } as any,
+    multiAssetRes as any,
+    { getFuturesContext: (ex, creds, pair) => getFuturesContext(ex, creds, pair) },
+  );
+  assert.equal(multiAssetRes.statusCode, 200);
+  assert.equal(multiAssetRes.body.compatible, true);
+  assert.equal(multiAssetRes.body.errorCode, null);
+  assert.equal(multiAssetRes.body.accountConfiguration.checks.oneWayMode, true);
+  assert.equal(multiAssetRes.body.accountConfiguration.checks.isolatedMargin, true);
+  assert.equal(multiAssetRes.body.accountConfiguration.checks.usdtBalanceAvailable, true);
+  assert.equal(multiAssetRes.body.accountConfiguration.compatibility.accountCompatible, true);
+  assert.equal(multiAssetRes.body.accountConfiguration.compatibility.tradeReady, true);
+  assert.equal(multiAssetRes.body.accountConfiguration.usdtAvailableBalance, "1000");
+  assert.deepEqual(multiAssetRes.body.accountConfiguration.missingRequirements, []);
+  assertNoSensitiveCredentials(multiAssetRes.body);
 
   // 2. Unknown position mode + Cross Margin
   mockBybitEndpoints(t, {
@@ -361,7 +405,7 @@ test("AuditLog persists sanitized Bybit diagnostics on preview/execution failure
 
   mockBybitEndpoints(t, {
     positions: [{ positionIdx: 0, size: "0" }],
-    marginMode: "ISOLATED_MARGIN",
+    marginMode: "REGULAR_MARGIN",
     unifiedMarginStatus: 5,
     coins: [
       {
@@ -401,9 +445,9 @@ test("AuditLog persists sanitized Bybit diagnostics on preview/execution failure
   assert.equal(createdLogs[0].action, "Bybit Account Configuration Rejected");
   assert.equal(String(createdLogs[0].userId), String(userId));
   assert.equal(String(createdLogs[0].targetId), String(connectionId));
-  assert.equal(createdLogs[0].details.errorCode, "UNSUPPORTED_ACCOUNT_MODE");
+  assert.equal(createdLogs[0].details.errorCode, "UNSUPPORTED_MARGIN_MODE");
   assert.equal(createdLogs[0].details.accountConfiguration.positionMode, "one_way");
-  assert.equal(createdLogs[0].details.accountConfiguration.checks.singleUsdtCollateral, false);
+  assert.equal(createdLogs[0].details.accountConfiguration.checks.isolatedMargin, false);
   assertNoSensitiveCredentials(createdLogs[0]);
 
   // 2. Repeated identical failure via previewTrade within 5 minutes is deduplicated
@@ -427,17 +471,17 @@ test("AuditLog persists sanitized Bybit diagnostics on preview/execution failure
     userId,
     exchangeConnectionId: connectionId,
     source: "previewTrade",
-    error: new TradeRiskError("UNSUPPORTED_MARGIN_MODE", "Cross margin unsupported", {
+    error: new TradeRiskError("UNSUPPORTED_ACCOUNT_MODE", "Portfolio margin unsupported", {
       accountConfiguration: {
         exchange: "bybit",
         symbol: "BTCUSDT",
         positionMode: "one_way",
-        marginMode: "cross",
-        checks: { oneWayMode: true, isolatedMargin: false, singleUsdtCollateral: true },
-        missingRequirements: ["Margin mode is Cross Margin (REGULAR_MARGIN)."],
+        marginMode: "portfolio",
+        checks: { oneWayMode: true, isolatedMargin: false, singleUsdtCollateral: false, usdtBalanceAvailable: true },
+        missingRequirements: ["Margin mode is Portfolio Margin (PORTFOLIO_MARGIN)."],
       },
     }),
   });
   assert.equal(createdLogs.length, 2);
-  assert.equal(createdLogs[1].details.errorCode, "UNSUPPORTED_MARGIN_MODE");
+  assert.equal(createdLogs[1].details.errorCode, "UNSUPPORTED_ACCOUNT_MODE");
 });

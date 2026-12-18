@@ -38,6 +38,13 @@ export interface BybitAccountConfiguration {
     oneWayMode: boolean | null;
     isolatedMargin: boolean | null;
     singleUsdtCollateral: boolean | null;
+    usdtBalanceAvailable: boolean | null;
+  };
+  usdtAvailableBalance: string | null;
+  usdtEquity: string | null;
+  compatibility: {
+    accountCompatible: boolean | null;
+    tradeReady: boolean | null;
   };
   missingRequirements: string[];
 }
@@ -121,6 +128,38 @@ function buildBybitAccountConfiguration(params: {
         }))
     : [];
 
+  let usdtAvailableBalance: string | null = null;
+  let usdtEquity: string | null = null;
+  let usdtBalanceAvailable: boolean | null = hasAccountCoins ? false : null;
+  if (hasAccountCoins) {
+    const usdtCoin = params.accountCoins!.find((c) => c && c.coin === "USDT");
+    if (usdtCoin) {
+      try {
+        usdtEquity = decimal(usdtCoin.equity, "USDT equity", true).toFixed();
+      } catch {
+        usdtEquity = null;
+      }
+      try {
+        const computed = decimal(usdtCoin.walletBalance, "USDT wallet balance", true)
+          .minus(decimal(usdtCoin.totalPositionIM, "Position margin", true))
+          .minus(decimal(usdtCoin.totalOrderIM, "Order margin", true))
+          .minus(decimal(usdtCoin.locked, "Locked balance", true))
+          .minus(decimal(usdtCoin.bonus ?? "0", "Bonus", true))
+          .minus(decimal(usdtCoin.spotBorrow ?? "0", "Borrowed balance", true));
+        if (computed.gt(0)) {
+          usdtAvailableBalance = computed.toFixed();
+          usdtBalanceAvailable = true;
+        } else {
+          usdtAvailableBalance = "0";
+          usdtBalanceAvailable = false;
+        }
+      } catch {
+        usdtAvailableBalance = null;
+        usdtBalanceAvailable = null;
+      }
+    }
+  }
+
   const checks: BybitAccountConfiguration["checks"] = {
     oneWayMode: positionMode === "unknown" ? null : positionMode === "one_way",
     isolatedMargin:
@@ -128,7 +167,17 @@ function buildBybitAccountConfiguration(params: {
     singleUsdtCollateral: hasAccountCoins
       ? nonUsdtCollateralCoins.length === 0
       : null,
+    usdtBalanceAvailable,
   };
+
+  const accountCompatible =
+    checks.oneWayMode === null || checks.isolatedMargin === null
+      ? null
+      : checks.oneWayMode && checks.isolatedMargin;
+  const tradeReady =
+    accountCompatible === null || checks.usdtBalanceAvailable === null
+      ? null
+      : accountCompatible && checks.usdtBalanceAvailable;
 
   const missingRequirements: string[] = [];
   if (positionMode === "hedge") {
@@ -157,9 +206,9 @@ function buildBybitAccountConfiguration(params: {
       "Bybit account margin mode could not be verified; ensure Unified Trading Account is set to Isolated Margin.",
     );
   }
-  if (nonUsdtCollateralCoins.length > 0) {
+  if (hasAccountCoins && checks.isolatedMargin === true && checks.usdtBalanceAvailable === false) {
     missingRequirements.push(
-      `Disable multi-asset collateral (collateralSwitch) or clear non-USDT balances for: ${nonUsdtCollateralCoins.map((c) => `${c.coin} (equity: ${c.equity})`).join(", ")}.`,
+      "Insufficient or unavailable USDT balance for isolated margin trading.",
     );
   }
 
@@ -173,6 +222,12 @@ function buildBybitAccountConfiguration(params: {
     unifiedMarginStatus,
     nonUsdtCollateralCoins,
     checks,
+    usdtAvailableBalance,
+    usdtEquity,
+    compatibility: {
+      accountCompatible,
+      tradeReady,
+    },
     missingRequirements,
   };
 }
@@ -299,21 +354,15 @@ async function bybitContext(
   if (!account || !["REGULAR_MARGIN", "ISOLATED_MARGIN"].includes(mode))
     throw rejectMode({ accountConfiguration });
   if (mode !== "ISOLATED_MARGIN") throw unsupportedCross({ accountConfiguration });
-  // A single USDT collateral pool makes USD/USDT available margin unambiguous.
-  if (
-    array(account.coin, "Bybit balances").some(
-      (c) =>
-        c.coin !== "USDT" &&
-        c.collateralSwitch &&
-        decimal(c.equity, "Collateral equity", true).gt(0),
-    )
-  )
-    throw rejectMode({ accountConfiguration });
-  const coin = account.coin.find((c: any) => c.coin === "USDT");
+  // Isolated Margin USDT perpetuals only consume USDT margin; non-USDT holdings
+  // (even with collateralSwitch enabled) are allowed and excluded from sizing.
+  const coins = array(account.coin, "Bybit balances");
+  const coin = coins.find((c: any) => c.coin === "USDT");
   if (!coin)
     throw new TradeRiskError(
       "BALANCE_UNAVAILABLE",
       "No USDT futures trading balance was returned by Bybit.",
+      { accountConfiguration },
     );
   const isolatedAvailable = () =>
     decimal(coin.walletBalance, "USDT wallet balance", true)
@@ -322,21 +371,18 @@ async function bybitContext(
       .minus(decimal(coin.locked, "Locked balance", true))
       .minus(decimal(coin.bonus ?? "0", "Bonus", true))
       .minus(decimal(coin.spotBorrow ?? "0", "Borrowed balance", true));
-  const available =
-    mode === "ISOLATED_MARGIN"
-      ? isolatedAvailable()
-      : D.min(
-          decimal(
-            account.totalAvailableBalance,
-            "Available futures margin",
-            true,
-          ),
-          decimal(coin.walletBalance, "USDT wallet balance", true)
-            .minus(coin.spotBorrow ?? "0")
-            .minus(coin.bonus ?? "0"),
-        );
+  const available = isolatedAvailable();
+  let availableBalance: string;
+  try {
+    availableBalance = amount(available, "Available futures balance");
+  } catch (err) {
+    if (err instanceof TradeRiskError && !err.details) {
+      err.details = { accountConfiguration };
+    }
+    throw err;
+  }
   return {
-    availableBalance: amount(available, "Available futures balance"),
+    availableBalance,
     accountBalance: amount(coin.equity, "USDT equity", true),
     takerFeeRate: amount(
       fees.result?.list?.[0]?.takerFeeRate,

@@ -4,6 +4,7 @@ import mongoose from "mongoose";
 import { getFuturesContext } from "../src/services/futuresExchangeService.js";
 import { executeTrade } from "../src/services/tradeExecutionService.js";
 import { previewTradeWithDependencies } from "../src/controllers/tradeController.js";
+import { planTrade } from "../src/services/tradePlanningService.js";
 import { TradeRiskError } from "../src/services/tradeRiskService.js";
 import { encryptCredentials, http } from "../src/services/exchangeConnectionService.js";
 import { Trade } from "../src/models/tradeModel.js";
@@ -273,7 +274,7 @@ test("Bybit One-Way Mode with Portfolio Margin (PORTFOLIO_MARGIN) reports UNSUPP
   );
 });
 
-test("Bybit One-Way Mode with non-USDT collateral enabled reports exact collateral coins without misreporting Hedge Mode", async t => {
+test("Bybit Isolated + One-Way Mode with non-USDT collateral enabled is compatible and sizes strictly from USDT", async t => {
   mockBybitContextRequests(t, {
     positions: [{ positionIdx: 0, size: "0" }],
     marginMode: "ISOLATED_MARGIN",
@@ -297,27 +298,24 @@ test("Bybit One-Way Mode with non-USDT collateral enabled reports exact collater
     ],
   });
 
-  await assert.rejects(
-    () =>
-      getFuturesContext("bybit", { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET }, "BTCUSDT"),
-    (err: unknown) => {
-      assert.ok(err instanceof TradeRiskError);
-      assert.equal(err.code, "UNSUPPORTED_ACCOUNT_MODE");
-      const cfg = err.details?.accountConfiguration;
-      assert.equal(cfg.positionMode, "one_way");
-      assert.equal(cfg.marginMode, "isolated");
-      assert.equal(cfg.checks.oneWayMode, true);
-      assert.equal(cfg.checks.isolatedMargin, true);
-      assert.equal(cfg.checks.singleUsdtCollateral, false);
-      assert.deepEqual(cfg.nonUsdtCollateralCoins, [
-        { coin: "BTC", equity: "0.25", collateralSwitch: true },
-      ]);
-      assert.ok(cfg.missingRequirements.some((m: string) => m.includes("BTC")));
-      assert.ok(!cfg.missingRequirements.some((m: string) => m.includes("Hedge Mode")));
-      assertNoSensitiveCredentials(cfg);
-      return true;
-    },
+  const ctx = await getFuturesContext(
+    "bybit",
+    { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+    "BTCUSDT",
   );
+  assert.equal(ctx.availableBalance, "1000");
+  assert.equal(ctx.accountBalance, "1000");
+  assert.equal(ctx.marginMode, "isolated");
+  assert.equal(ctx.accountConfiguration?.positionMode, "one_way");
+  assert.equal(ctx.accountConfiguration?.marginMode, "isolated");
+  assert.equal(ctx.accountConfiguration?.checks.oneWayMode, true);
+  assert.equal(ctx.accountConfiguration?.checks.isolatedMargin, true);
+  assert.equal(ctx.accountConfiguration?.checks.usdtBalanceAvailable, true);
+  assert.equal(ctx.accountConfiguration?.compatibility.accountCompatible, true);
+  assert.equal(ctx.accountConfiguration?.compatibility.tradeReady, true);
+  assert.equal(ctx.accountConfiguration?.usdtAvailableBalance, "1000");
+  assert.deepEqual(ctx.accountConfiguration?.missingRequirements, []);
+  assertNoSensitiveCredentials(ctx);
 });
 
 test("Bybit empty or unverifiable position list reports positionMode=unknown rather than inferring One-Way Mode", async t => {
@@ -347,9 +345,10 @@ test("Bybit empty or unverifiable position list reports positionMode=unknown rat
 test("previewTrade and executeTrade expose sanitized accountConfiguration on failure and preview success", async t => {
   const { userId, connectionId, sourceTradeId } = mockDbModelsForTradeEndpoints(t);
 
+  // Cross Margin failure exposes sanitized accountConfiguration on both executeTrade and previewTrade
   mockBybitContextRequests(t, {
     positions: [{ positionIdx: 0, size: "0" }],
-    marginMode: "ISOLATED_MARGIN",
+    marginMode: "REGULAR_MARGIN",
     unifiedMarginStatus: 5,
     coins: [
       {
@@ -385,12 +384,11 @@ test("previewTrade and executeTrade expose sanitized accountConfiguration on fai
   );
 
   assert.equal(execOutcome.status, 422);
-  assert.equal(execOutcome.body.code, "UNSUPPORTED_ACCOUNT_MODE");
+  assert.equal(execOutcome.body.code, "UNSUPPORTED_MARGIN_MODE");
   assert.equal(execOutcome.body.accountConfiguration?.positionMode, "one_way");
-  assert.equal(execOutcome.body.accountConfiguration?.checks.singleUsdtCollateral, false);
-  assert.deepEqual(execOutcome.body.accountConfiguration?.nonUsdtCollateralCoins, [
-    { coin: "ETH", equity: "1.5", collateralSwitch: true },
-  ]);
+  assert.equal(execOutcome.body.accountConfiguration?.marginMode, "cross");
+  assert.equal(execOutcome.body.accountConfiguration?.checks.isolatedMargin, false);
+  assert.equal(execOutcome.body.accountConfiguration?.compatibility.accountCompatible, false);
   assertNoSensitiveCredentials(execOutcome.body);
 
   let failPreviewStatus = 0;
@@ -417,16 +415,33 @@ test("previewTrade and executeTrade expose sanitized accountConfiguration on fai
   );
 
   assert.equal(failPreviewStatus, 422);
-  assert.equal(failPreviewBody.code, "UNSUPPORTED_ACCOUNT_MODE");
+  assert.equal(failPreviewBody.code, "UNSUPPORTED_MARGIN_MODE");
   assert.equal(failPreviewBody.accountConfiguration?.positionMode, "one_way");
-  assert.equal(failPreviewBody.accountConfiguration?.checks.singleUsdtCollateral, false);
+  assert.equal(failPreviewBody.accountConfiguration?.checks.isolatedMargin, false);
   assertNoSensitiveCredentials(failPreviewBody);
 
-  // Now simulate a valid Bybit configuration and verify preview success returns accountConfiguration
+  // Valid Isolated + One-Way configuration (even with ETH collateral) returns 200 and accountConfiguration
   mockBybitContextRequests(t, {
     positions: [{ positionIdx: 0, size: "0" }],
     marginMode: "ISOLATED_MARGIN",
     unifiedMarginStatus: 5,
+    coins: [
+      {
+        coin: "USDT",
+        equity: "1000",
+        walletBalance: "1000",
+        totalPositionIM: "0",
+        totalOrderIM: "0",
+        locked: "0",
+        collateralSwitch: true,
+      },
+      {
+        coin: "ETH",
+        equity: "1.5",
+        walletBalance: "1.5",
+        collateralSwitch: true,
+      },
+    ],
   });
 
   let okPreviewStatus = 0;
@@ -457,7 +472,10 @@ test("previewTrade and executeTrade expose sanitized accountConfiguration on fai
   assert.equal(okPreviewBody.preview.accountConfiguration?.marginMode, "isolated");
   assert.equal(okPreviewBody.preview.accountConfiguration?.checks.oneWayMode, true);
   assert.equal(okPreviewBody.preview.accountConfiguration?.checks.isolatedMargin, true);
-  assert.equal(okPreviewBody.preview.accountConfiguration?.checks.singleUsdtCollateral, true);
+  assert.equal(okPreviewBody.preview.accountConfiguration?.checks.usdtBalanceAvailable, true);
+  assert.equal(okPreviewBody.preview.accountConfiguration?.compatibility.accountCompatible, true);
+  assert.equal(okPreviewBody.preview.accountConfiguration?.compatibility.tradeReady, true);
+  assert.equal(okPreviewBody.preview.balance, "1000");
   assert.ok(
     okPreviewBody.preview.accountConfiguration?.missingRequirements.length === 0,
   );
@@ -514,4 +532,294 @@ test("Bybit missing or malformed positionIdx (e.g. undefined or string) reports 
       },
     );
   }
+});
+
+test("Bybit Isolated + One-Way sizing uses verified USDT only and is identical with multiple non-USDT assets (collateral on or off)", async t => {
+  process.env.EXCHANGE_MODE = "live";
+  const usdtOnlyCoin = [
+    {
+      coin: "USDT",
+      equity: "1000",
+      walletBalance: "1000",
+      totalPositionIM: "0",
+      totalOrderIM: "0",
+      locked: "0",
+      collateralSwitch: true,
+    },
+  ];
+  const multiAltcoins = (collateralSwitch: boolean) => [
+    ...usdtOnlyCoin,
+    { coin: "LINK", equity: "5", walletBalance: "5", collateralSwitch },
+    { coin: "SUI", equity: "40", walletBalance: "40", collateralSwitch },
+    { coin: "CAKE", equity: "10", walletBalance: "10", collateralSwitch },
+    { coin: "ATOM", equity: "5", walletBalance: "5", collateralSwitch },
+    { coin: "WLD", equity: "15", walletBalance: "15", collateralSwitch },
+    { coin: "JUP", equity: "30", walletBalance: "30", collateralSwitch },
+    { coin: "PYTH", equity: "50", walletBalance: "50", collateralSwitch },
+  ];
+
+  const planArgs = {
+    pair: "BTCUSDT",
+    direction: "buy" as const,
+    entry: "100000",
+    sl: "99500",
+    tp: "101000",
+  };
+
+  mockBybitContextRequests(t, {
+    positions: [{ positionIdx: 0, size: "0" }],
+    marginMode: "ISOLATED_MARGIN",
+    unifiedMarginStatus: 5,
+    coins: usdtOnlyCoin,
+  });
+  const usdtOnlyPlan = await planTrade(
+    "bybit",
+    { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+    planArgs,
+    { getCurrentPrice: async () => ({ price: "100000", raw: {} }) },
+  );
+
+  for (const collateralEnabled of [true, false]) {
+    mockBybitContextRequests(t, {
+      positions: [{ positionIdx: 0, size: "0" }],
+      marginMode: "ISOLATED_MARGIN",
+      unifiedMarginStatus: 5,
+      coins: multiAltcoins(collateralEnabled),
+    });
+    const multiAssetPlan = await planTrade(
+      "bybit",
+      { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+      planArgs,
+      { getCurrentPrice: async () => ({ price: "100000", raw: {} }) },
+    );
+
+    assert.equal(multiAssetPlan.sizing.availableBalance, usdtOnlyPlan.sizing.availableBalance);
+    assert.equal(multiAssetPlan.sizing.riskAmount, usdtOnlyPlan.sizing.riskAmount);
+    assert.equal(multiAssetPlan.sizing.positionQuantity, usdtOnlyPlan.sizing.positionQuantity);
+    assert.equal(multiAssetPlan.sizing.orderQuantity, usdtOnlyPlan.sizing.orderQuantity);
+    assert.equal(multiAssetPlan.context.accountConfiguration?.compatibility.accountCompatible, true);
+    assert.equal(multiAssetPlan.context.accountConfiguration?.compatibility.tradeReady, true);
+  }
+});
+
+test("Bybit Isolated + One-Way rejects when total equity is high due to altcoins but USDT is insufficient", async t => {
+  process.env.EXCHANGE_MODE = "live";
+  mockBybitContextRequests(t, {
+    positions: [{ positionIdx: 0, size: "0" }],
+    marginMode: "ISOLATED_MARGIN",
+    unifiedMarginStatus: 5,
+    coins: [
+      {
+        coin: "USDT",
+        equity: "2.00",
+        walletBalance: "2.00",
+        totalPositionIM: "0",
+        totalOrderIM: "0",
+        locked: "0",
+        collateralSwitch: true,
+      },
+      { coin: "LINK", equity: "10", walletBalance: "10", collateralSwitch: true },
+      { coin: "SUI", equity: "50", walletBalance: "50", collateralSwitch: true },
+    ],
+  });
+
+  await assert.rejects(
+    () =>
+      planTrade(
+        "bybit",
+        { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+        {
+          pair: "BTCUSDT",
+          direction: "buy",
+          entry: "100000",
+          sl: "99500",
+          tp: "101000",
+        },
+        { getCurrentPrice: async () => ({ price: "100000", raw: {} }) },
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof TradeRiskError);
+      assert.equal(err.code, "MINIMUM_QUANTITY");
+      return true;
+    },
+  );
+});
+
+test("Bybit Isolated available USDT deducts existing position margin (totalPositionIM) and open order margin (totalOrderIM) without double-counting", async t => {
+  mockBybitContextRequests(t, {
+    positions: [{ positionIdx: 0, size: "0" }],
+    marginMode: "ISOLATED_MARGIN",
+    unifiedMarginStatus: 5,
+    coins: [
+      {
+        coin: "USDT",
+        equity: "1000",
+        walletBalance: "1000",
+        totalPositionIM: "350",
+        totalOrderIM: "150",
+        locked: "50",
+        collateralSwitch: true,
+      },
+      { coin: "BTC", equity: "1", walletBalance: "1", collateralSwitch: true },
+    ],
+  });
+
+  const ctx = await getFuturesContext(
+    "bybit",
+    { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+    "BTCUSDT",
+  );
+  assert.equal(ctx.availableBalance, "450");
+  assert.equal(ctx.accountConfiguration?.usdtAvailableBalance, "450");
+  assert.equal(ctx.accountConfiguration?.checks.usdtBalanceAvailable, true);
+});
+
+test("Bybit rejects zero USDT even when non-USDT holdings exist", async t => {
+  mockBybitContextRequests(t, {
+    positions: [{ positionIdx: 0, size: "0" }],
+    marginMode: "ISOLATED_MARGIN",
+    unifiedMarginStatus: 5,
+    coins: [
+      {
+        coin: "USDT",
+        equity: "0",
+        walletBalance: "0",
+        totalPositionIM: "0",
+        totalOrderIM: "0",
+        locked: "0",
+        collateralSwitch: true,
+      },
+      { coin: "BTC", equity: "2", walletBalance: "2", collateralSwitch: true },
+    ],
+  });
+
+  await assert.rejects(
+    () =>
+      getFuturesContext(
+        "bybit",
+        { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+        "BTCUSDT",
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof TradeRiskError);
+      assert.equal(err.code, "INVALID_EXCHANGE_RULES");
+      const cfg = err.details?.accountConfiguration;
+      assert.equal(cfg?.checks.oneWayMode, true);
+      assert.equal(cfg?.checks.isolatedMargin, true);
+      assert.equal(cfg?.checks.usdtBalanceAvailable, false);
+      assert.equal(cfg?.compatibility.accountCompatible, true);
+      assert.equal(cfg?.compatibility.tradeReady, false);
+      return true;
+    },
+  );
+});
+
+test("Bybit fails safely on unknown margin mode, missing/malformed USDT balance, timeout, and unexpected response shape", async t => {
+  // 1. Unknown margin mode
+  for (const unknownMode of [null, undefined, "UNKNOWN_MODE"]) {
+    mockBybitContextRequests(t, {
+      positions: [{ positionIdx: 0, size: "0" }],
+      marginMode: unknownMode as any,
+      unifiedMarginStatus: 5,
+    });
+    await assert.rejects(
+      () =>
+        getFuturesContext(
+          "bybit",
+          { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+          "BTCUSDT",
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof TradeRiskError);
+        assert.equal(err.code, "UNSUPPORTED_ACCOUNT_MODE");
+        assert.equal(err.details?.accountConfiguration?.marginMode, "unknown");
+        return true;
+      },
+    );
+  }
+
+  // 2. Missing USDT entry
+  mockBybitContextRequests(t, {
+    positions: [{ positionIdx: 0, size: "0" }],
+    marginMode: "ISOLATED_MARGIN",
+    unifiedMarginStatus: 5,
+    coins: [{ coin: "BTC", equity: "1", walletBalance: "1", collateralSwitch: true }],
+  });
+  await assert.rejects(
+    () =>
+      getFuturesContext(
+        "bybit",
+        { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+        "BTCUSDT",
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof TradeRiskError);
+      assert.equal(err.code, "BALANCE_UNAVAILABLE");
+      assert.equal(err.details?.accountConfiguration?.checks.usdtBalanceAvailable, false);
+      return true;
+    },
+  );
+
+  // 3. Malformed USDT walletBalance
+  mockBybitContextRequests(t, {
+    positions: [{ positionIdx: 0, size: "0" }],
+    marginMode: "ISOLATED_MARGIN",
+    unifiedMarginStatus: 5,
+    coins: [
+      {
+        coin: "USDT",
+        equity: "100",
+        walletBalance: "not-a-number",
+        totalPositionIM: "0",
+        totalOrderIM: "0",
+        locked: "0",
+        collateralSwitch: true,
+      },
+    ],
+  });
+  await assert.rejects(
+    () =>
+      getFuturesContext(
+        "bybit",
+        { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+        "BTCUSDT",
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof TradeRiskError);
+      assert.equal(err.code, "INVALID_EXCHANGE_RULES");
+      return true;
+    },
+  );
+
+  // 4. API timeout / incomplete response
+  t.mock.method(http, "get", async () => {
+    throw new Error("timeout of 8000ms exceeded");
+  });
+  await assert.rejects(
+    () =>
+      getFuturesContext(
+        "bybit",
+        { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+        "BTCUSDT",
+      ),
+  );
+
+  // 5. Unexpected response structure (positions result.list is not an array)
+  t.mock.method(http, "get", async () => ({ data: { retCode: 0, time: Date.now() } }));
+  t.mock.method(http, "request", async () => ({
+    data: { retCode: 0, result: { list: null } },
+  }));
+  await assert.rejects(
+    () =>
+      getFuturesContext(
+        "bybit",
+        { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+        "BTCUSDT",
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof TradeRiskError);
+      assert.equal(err.code, "INVALID_EXCHANGE_RESPONSE");
+      return true;
+    },
+  );
 });
