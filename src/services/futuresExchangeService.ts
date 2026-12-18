@@ -140,12 +140,7 @@ function buildBybitAccountConfiguration(params: {
         usdtEquity = null;
       }
       try {
-        const computed = decimal(usdtCoin.walletBalance, "USDT wallet balance", true)
-          .minus(decimal(usdtCoin.totalPositionIM, "Position margin", true))
-          .minus(decimal(usdtCoin.totalOrderIM, "Order margin", true))
-          .minus(decimal(usdtCoin.locked, "Locked balance", true))
-          .minus(decimal(usdtCoin.bonus ?? "0", "Bonus", true))
-          .minus(decimal(usdtCoin.spotBorrow ?? "0", "Borrowed balance", true));
+        const computed = bybitIsolatedUsdtAvailable(usdtCoin);
         if (computed.gt(0)) {
           usdtAvailableBalance = computed.toFixed();
           usdtBalanceAvailable = true;
@@ -241,6 +236,17 @@ function array(value: any, name: string): any[] {
 }
 function amount(value: any, name: string, zero = false) {
   return decimal(value, name, zero).toFixed();
+}
+function bybitIsolatedUsdtAvailable(coin: any) {
+  const bonus =
+    coin.bonus === undefined || coin.bonus === null || coin.bonus === ""
+      ? "0"
+      : coin.bonus;
+  return decimal(coin.walletBalance, "USDT wallet balance", true)
+    .minus(decimal(coin.totalPositionIM, "Position margin", true))
+    .minus(decimal(coin.totalOrderIM, "Order margin", true))
+    .minus(decimal(coin.locked, "Locked balance", true))
+    .minus(decimal(bonus, "Bonus", true));
 }
 
 export async function assertSymbolFree(
@@ -364,14 +370,7 @@ async function bybitContext(
       "No USDT futures trading balance was returned by Bybit.",
       { accountConfiguration },
     );
-  const isolatedAvailable = () =>
-    decimal(coin.walletBalance, "USDT wallet balance", true)
-      .minus(decimal(coin.totalPositionIM, "Position margin", true))
-      .minus(decimal(coin.totalOrderIM, "Order margin", true))
-      .minus(decimal(coin.locked, "Locked balance", true))
-      .minus(decimal(coin.bonus ?? "0", "Bonus", true))
-      .minus(decimal(coin.spotBorrow ?? "0", "Borrowed balance", true));
-  const available = isolatedAvailable();
+  const available = bybitIsolatedUsdtAvailable(coin);
   let availableBalance: string;
   try {
     availableBalance = amount(available, "Available futures balance");
@@ -692,12 +691,7 @@ export async function refreshAvailableFuturesBalance(
       );
     const available =
       context.marginMode === "isolated"
-        ? decimal(coin.walletBalance, "Wallet balance", true)
-            .minus(decimal(coin.totalPositionIM, "Position margin", true))
-            .minus(decimal(coin.totalOrderIM, "Order margin", true))
-            .minus(decimal(coin.locked, "Locked balance", true))
-            .minus(coin.bonus ?? "0")
-            .minus(coin.spotBorrow ?? "0")
+        ? bybitIsolatedUsdtAvailable(coin)
         : D.min(
             decimal(account.totalAvailableBalance, "Available margin", true),
             decimal(coin.walletBalance, "USDT balance", true)

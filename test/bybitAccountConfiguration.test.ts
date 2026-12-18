@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import mongoose from "mongoose";
-import { getFuturesContext } from "../src/services/futuresExchangeService.js";
+import {
+  getFuturesContext,
+  refreshAvailableFuturesBalance,
+} from "../src/services/futuresExchangeService.js";
 import { executeTrade } from "../src/services/tradeExecutionService.js";
 import { previewTradeWithDependencies } from "../src/controllers/tradeController.js";
 import { planTrade } from "../src/services/tradePlanningService.js";
@@ -27,6 +30,8 @@ function mockBybitContextRequests(
       totalPositionIM?: string;
       totalOrderIM?: string;
       locked?: string;
+      bonus?: string;
+      spotBorrow?: string;
       collateralSwitch?: boolean;
     }>;
   },
@@ -822,4 +827,118 @@ test("Bybit fails safely on unknown margin mode, missing/malformed USDT balance,
       return true;
     },
   );
+});
+
+test("Bybit isolated USDT available balance does not double-count spotBorrow in getFuturesContext, diagnostics, or refreshAvailableFuturesBalance", async t => {
+  mockBybitContextRequests(t, {
+    positions: [{ positionIdx: 0, size: "0" }],
+    marginMode: "ISOLATED_MARGIN",
+    unifiedMarginStatus: 5,
+    coins: [
+      {
+        coin: "USDT",
+        equity: "1000",
+        walletBalance: "1000",
+        totalPositionIM: "100",
+        totalOrderIM: "50",
+        locked: "25",
+        bonus: "15",
+        spotBorrow: "200",
+        collateralSwitch: true,
+      },
+      {
+        coin: "BTC",
+        equity: "2.5",
+        walletBalance: "2.5",
+        spotBorrow: "0.5",
+        collateralSwitch: true,
+      },
+    ],
+  });
+
+  // 1000 - 100 - 50 - 25 - 15 = 810 (spotBorrow=200 must NOT be subtracted again)
+  const ctx = await getFuturesContext(
+    "bybit",
+    { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+    "BTCUSDT",
+  );
+  assert.equal(ctx.availableBalance, "810");
+  assert.equal(ctx.accountConfiguration?.usdtAvailableBalance, "810");
+  assert.equal(ctx.accountConfiguration?.checks.usdtBalanceAvailable, true);
+
+  const refreshed = await refreshAvailableFuturesBalance(
+    "bybit",
+    { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+    ctx,
+  );
+  assert.equal(refreshed, "810");
+});
+
+test("Bybit isolated USDT available balance deducts bonus, totalPositionIM, totalOrderIM, and locked independently and together, isolated from non-USDT assets", async t => {
+  const cases = [
+    {
+      name: "bonus only",
+      usdt: { walletBalance: "1000", totalPositionIM: "0", totalOrderIM: "0", locked: "0", bonus: "40" },
+      expected: "960",
+    },
+    {
+      name: "totalPositionIM only",
+      usdt: { walletBalance: "1000", totalPositionIM: "120", totalOrderIM: "0", locked: "0", bonus: "0" },
+      expected: "880",
+    },
+    {
+      name: "totalOrderIM only",
+      usdt: { walletBalance: "1000", totalPositionIM: "0", totalOrderIM: "80", locked: "0", bonus: "0" },
+      expected: "920",
+    },
+    {
+      name: "locked only",
+      usdt: { walletBalance: "1000", totalPositionIM: "0", totalOrderIM: "0", locked: "30", bonus: "0" },
+      expected: "970",
+    },
+    {
+      name: "all fields combined with empty string bonus fallback rejected safely if non-numeric",
+      usdt: { walletBalance: "1000", totalPositionIM: "120", totalOrderIM: "80", locked: "30", bonus: "40", spotBorrow: "100" },
+      expected: "730",
+    },
+    {
+      name: "empty string bonus treated as 0",
+      usdt: { walletBalance: "500", totalPositionIM: "50", totalOrderIM: "25", locked: "10", bonus: "" },
+      expected: "415",
+    },
+  ];
+
+  for (const tc of cases) {
+    mockBybitContextRequests(t, {
+      positions: [{ positionIdx: 0, size: "0" }],
+      marginMode: "ISOLATED_MARGIN",
+      unifiedMarginStatus: 5,
+      coins: [
+        {
+          coin: "USDT",
+          equity: tc.usdt.walletBalance,
+          ...tc.usdt,
+          collateralSwitch: true,
+        },
+        {
+          coin: "ETH",
+          equity: "5000",
+          walletBalance: "5000",
+          totalPositionIM: "100",
+          totalOrderIM: "50",
+          locked: "25",
+          bonus: "10",
+          collateralSwitch: true,
+        },
+      ],
+    });
+
+    const ctx = await getFuturesContext(
+      "bybit",
+      { apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET },
+      "BTCUSDT",
+    );
+    assert.equal(ctx.availableBalance, tc.expected, `Failed case: ${tc.name}`);
+    assert.equal(ctx.accountConfiguration?.usdtAvailableBalance, tc.expected, `Failed diagnostics case: ${tc.name}`);
+  }
 });
