@@ -14,6 +14,7 @@ import { previewTradeWithDependencies } from "../src/controllers/tradeController
 import { closeProTrade } from "../src/controllers/proTraderDashboardController.js";
 import { testConnection } from "../src/controllers/exchangeController.js";
 import { setupBitgetConnection } from "../src/services/bitgetSetupService.js";
+import { SUPPORTED_PAIRS } from "../src/constants.js";
 
 const rules: InstrumentRules = { symbol: "BTCUSDT", quantityStep: "0.0001", minimumQuantity: "0.0001", maximumQuantity: "100",
   minimumNotional: "5", priceTickSize: "0.1", contractSize: "1", minimumLeverage: "1", maximumLeverage: "100", leverageStep: "1",
@@ -202,15 +203,16 @@ test("testing an existing Bitget connection prepares every supported pair and sa
   const response = { status(value: number) { status = value; return this; }, json(value: any) { body = value; return this; } };
   await testConnection({ user: userId, params: { connectionId: String(connection._id) } } as any, response as any);
   assert.equal(status, 200, JSON.stringify(body));
-  assert.equal(writes, 20);
-  assert.equal(body.accountInfo.isolatedMarginSetup.pairs.length, 10);
+  assert.equal(writes, 2 * SUPPORTED_PAIRS.length);
+  assert.deepEqual(body.accountInfo.isolatedMarginSetup.pairs.map((pair: { symbol: string }) => pair.symbol), [...SUPPORTED_PAIRS]);
+  for (const pair of ["NEARUSDT", "PYTHUSDT", "ICPUSDT", "ARBUSDT", "CRVUSDT", "XAUUSDT"]) assert.ok(configured.has(pair));
   assert.ok(body.accountInfo.isolatedMarginSetup.pairs.every((pair: any) => pair.status === "configured"));
   const stored = await ExchangeConnection.findById(connection._id);
   assert.equal(stored?.executionLockToken, null);
-  assert.equal((stored?.accountInfo as any).isolatedMarginSetup.pairs.length, 10);
+  assert.equal((stored?.accountInfo as any).isolatedMarginSetup.pairs.length, SUPPORTED_PAIRS.length);
   await testConnection({ user: userId, params: { connectionId: String(connection._id) } } as any, response as any);
   assert.equal(status, 200);
-  assert.equal(writes, 20);
+  assert.equal(writes, 2 * SUPPORTED_PAIRS.length);
   assert.ok(body.accountInfo.isolatedMarginSetup.pairs.every((pair: any) => pair.status === "ready"));
 });
 test("frontend balance is ignored, leverage precedes submission, protection precedes success, snapshot persists", async () => {

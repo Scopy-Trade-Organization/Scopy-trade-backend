@@ -6,6 +6,7 @@ import { triggerAutomaticCopies } from "../services/automaticCopyService.js";
 import { Request, Response } from "express";
 import mongoose from "mongoose";
 import { Trade } from "../models/tradeModel.js";
+import { PUBLIC_TRADER_FIELDS } from "../models/userModel.js";
 import { ExchangeConnection } from "../models/exchangeConnectionModel.js";
 import {
   getExchangeBalance,
@@ -158,7 +159,7 @@ export async function getUserTrades(req: Request, res: Response) {
         .populate({
           path: "sourceTradeId",
           select: "userId pair",
-          populate: { path: "userId", select: "firstName lastName traderID profilePhoto" },
+          populate: { path: "userId", select: PUBLIC_TRADER_FIELDS },
         })
         .sort({ createdAt: -1 })
         .skip(skip)

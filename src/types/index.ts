@@ -9,6 +9,7 @@ export interface LoginRequestBody {
 export interface RegisterRequestBody {
   firstName: string;
   lastName: string;
+  username: string;
   email: string;
   sponsored?: boolean;
   password: string;

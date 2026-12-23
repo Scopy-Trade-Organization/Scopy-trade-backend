@@ -2,6 +2,9 @@ import { Schema, model, InferSchemaType, HydratedDocument } from "mongoose";
 import validator from "validator";
 import bcrypt from "bcrypt";
 
+export const USERNAME_PATTERN = /^[a-zA-Z0-9_]{3,30}$/;
+export const PUBLIC_TRADER_FIELDS = "username profilePhoto";
+
 const userSchema = new Schema(
   {
     firstName: {
@@ -14,6 +17,7 @@ const userSchema = new Schema(
       required: true,
       trim: true,
     },
+    username: { type: String, trim: true, lowercase: true, match: USERNAME_PATTERN },
     googleId: {
       type: String,
       sparse: true,
@@ -116,6 +120,7 @@ userSchema.methods.comparePassword = async function (enteredPassword: string) {
 
 userSchema.index({ status: 1, createdAt: -1 });
 userSchema.index({ isVerified: 1, createdAt: -1 });
+userSchema.index({ username: 1 }, { unique: true, partialFilterExpression: { username: { $type: "string" } } });
 
 export type IUser = InferSchemaType<typeof userSchema>;
 export type UserDocument = HydratedDocument<IUser>;

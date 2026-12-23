@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
 import bcrypt from "bcrypt";
 import { userAccessError } from "../helpers/userAccess.js";
-import User from "../models/userModel.js";
+import User, { USERNAME_PATTERN } from "../models/userModel.js";
 import validator from "validator";
 import { LoginRequestBody, RegisterRequestBody } from "../types/index.js";
 import AuditLog from "../models/auditLogModel.js";
@@ -31,6 +31,19 @@ export const generateCopyTraderID = () =>
 export const generateProTraderID = () =>
   "SPT-" + Math.random().toString(36).substring(2, 10).toUpperCase();
 
+const usernamePrompt = "Add a username to your profile so other traders can recognize you.";
+const usernameFormatError = "Use 3 to 30 letters, numbers, or underscores for your username.";
+
+function normalizeUsername(value: unknown) {
+  const username = typeof value === "string" ? value.trim() : "";
+  return USERNAME_PATTERN.test(username) ? username.toLowerCase() : null;
+}
+
+function isDuplicateUsername(error: unknown) {
+  const duplicate = error as { code?: number; keyPattern?: { username?: number } } | null;
+  return duplicate?.code === 11000 && duplicate.keyPattern?.username === 1;
+}
+
 // User Registration
 export const registerUser = async (
   req: Request<{}, {}, RegisterRequestBody>,
@@ -40,12 +53,15 @@ export const registerUser = async (
     const {
       firstName,
       lastName,
+      username: requestedUsername,
       email,
       password,
       role,
       confirmPassword,
       sponsored,
     } = req.body;
+    const username = normalizeUsername(requestedUsername);
+    if (!username) return res.status(400).json({ status: "fail", message: usernameFormatError });
 
     // Validate user input
     if (
@@ -144,6 +160,7 @@ export const registerUser = async (
       password: hashedPassword,
       firstName,
       lastName,
+      username,
       role,
       isVerified: false,
       status: "pending",
@@ -166,6 +183,7 @@ export const registerUser = async (
       data: { email: user.email, status: user.status },
     });
   } catch (err: any) {
+    if (isDuplicateUsername(err)) return res.status(409).json({ status: "fail", message: "That username is already taken." });
     console.error("Error registering user:", err);
     return res.status(500).json({
       status: "error",
@@ -263,7 +281,8 @@ export const login = async (
 
     return res.status(200).json({
       status: "success",
-      data: { user },
+      ...(!user.username ? { message: usernamePrompt } : {}),
+      data: { user, needsUsername: !user.username },
     });
   } catch (err: any) {
     console.error("Login error:", err);
@@ -476,6 +495,39 @@ export const whoami = async (req: Request, res: Response) => {
       status: "error",
       message: "Failed to fetch user info",
     });
+  }
+};
+
+export const updateProfile = async (req: Request, res: Response) => {
+  const body: Record<string, unknown> = req.body ?? {};
+  const fields = Object.keys(body);
+  if (!fields.length || fields.some(field => !["username", "firstName", "lastName"].includes(field))) {
+    return res.status(400).json({ status: "fail", message: "Provide a username, first name, or last name to update." });
+  }
+
+  const updates: { username?: string; firstName?: string; lastName?: string } = {};
+  for (const field of ["firstName", "lastName"] as const) {
+    if (!Object.hasOwn(body, field)) continue;
+    const value = body[field];
+    if (typeof value !== "string" || !value.trim()) {
+      return res.status(400).json({ status: "fail", message: `${field === "firstName" ? "First" : "Last"} name must not be blank.` });
+    }
+    updates[field] = value.trim();
+  }
+  if (Object.hasOwn(body, "username")) {
+    const username = normalizeUsername(body.username);
+    if (!username) return res.status(400).json({ status: "fail", message: usernameFormatError });
+    updates.username = username;
+  }
+
+  try {
+    const user = await User.findByIdAndUpdate(req.user, { $set: updates }, { new: true, runValidators: true });
+    if (!user) return res.status(404).json({ status: "fail", message: "User not found" });
+    return res.json({ status: "success", data: user });
+  } catch (error) {
+    if (isDuplicateUsername(error)) return res.status(409).json({ status: "fail", message: "That username is already taken." });
+    console.error("Error updating profile:", error);
+    return res.status(500).json({ status: "error", message: "Could not update your profile." });
   }
 };
 

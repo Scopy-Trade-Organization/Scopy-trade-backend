@@ -16,6 +16,7 @@ import { CopySubscription, CopyExecution, CopyExecutionLock, CopyNotification } 
 import { ExchangeConnection } from "../src/models/exchangeConnectionModel.js";
 import proRouter from "../src/routes/proTraderDashboardRoutes.js";
 import copyRouter from "../src/routes/copyTraderDashboardRoutes.js";
+import userAuthRouter from "../src/routes/userAuthRoutes.js";
 import { signRefreshToken, signAccessToken } from "../src/helpers/jwtHelper.js";
 import { deliverCopyFailureEmails, drainCopyQueue, enqueueAutomaticCopies } from "../src/services/automaticCopyService.js";
 import { getProfitShareSummary } from "../src/services/profitSharingService.js";
@@ -43,6 +44,7 @@ before(async () => {
   app.post("/login", login);
   app.post("/refresh", refreshToken);
   app.post("/verify-signup", verifySignupOtp);
+  app.use("/auth", userAuthRouter);
   app.use("/pro", proRouter);
   app.use("/copy", copyRouter);
   server = app.listen(0, "127.0.0.1");
@@ -361,11 +363,14 @@ async function post(path: string, body: unknown, cookie = "") {
 
 test("registration sends an OTP and requires verification before login, including repeat registration", async () => {
   const email = "status-registration@example.com", password = "StrongPassword123!";
-  const body = { firstName: "Test", lastName: "Trader", email, password, confirmPassword: password, role: "CopyTrader" };
+  const body = { firstName: "Test", lastName: "Trader", username: "Signup_Trader", email, password, confirmPassword: password, role: "CopyTrader" };
+  assert.equal((await post("/register", { ...body, username: undefined })).status, 400);
   const response = await post("/register", body);
   assert.equal(response.status, 201);
   assert.equal((await response.json()).data.status, "pending");
   assert.equal((await User.findOne({ email }).lean())?.isVerified, false);
+  assert.equal((await User.findOne({ email }).lean())?.username, "signup_trader");
+  assert.equal((await post("/register", { ...body, email: "username-conflict@example.com", username: "SIGNUP_TRADER" })).status, 409);
   assert.equal((await post("/login", { email, password })).status, 403);
   assert.equal(sentEmails.at(-1).to, email);
   assert.match(sentEmails.at(-1).subject, /^\d{6} is your/);
@@ -374,6 +379,64 @@ test("registration sends an OTP and requires verification before login, includin
   assert.equal((await post("/verify-signup", { email, otp: "invalid" })).status, 400);
   assert.equal((await post("/verify-signup", { email, otp })).status, 200);
   assert.equal((await post("/login", { email, password })).status, 200);
+});
+
+test("legacy accounts get a username reminder until they save an available username", async () => {
+  const copier = await user("CopyTrader", "active");
+  const password = "LegacyPassword123!";
+  await User.updateOne({ _id: copier._id }, { $set: { password: await bcrypt.hash(password, 4) } });
+  const credentials = { email: `${copier._id}@example.com`, password };
+  const loginResult = await (await post("/login", credentials)).json();
+  assert.equal(loginResult.data.needsUsername, true);
+  assert.match(loginResult.message, /Add a username/);
+
+  const update = (profile: Record<string, unknown>, cookie = copier.cookie) => fetch(`${baseUrl}/auth/me`, {
+    method: "PATCH", headers: { Cookie: cookie, "Content-Type": "application/json" }, body: JSON.stringify(profile),
+  });
+  assert.equal((await update({ username: "legacy_account" }, "")).status, 401);
+  assert.equal((await update({ username: "invalid username" })).status, 400);
+  assert.equal((await update({ firstName: "  " })).status, 400);
+  assert.equal((await update({ firstName: "Changed", role: "ProTrader" })).status, 400);
+  assert.equal((await update({ username: "SIGNUP_TRADER", firstName: "Changed" })).status, 409);
+  const currentProfile = await request("/auth/me", copier.cookie, "GET");
+  assert.equal((await currentProfile.json()).data.firstName, "Test");
+  const saved = await update({ username: "Legacy_Account", firstName: " Alex ", lastName: "Morgan" });
+  assert.equal(saved.status, 200);
+  const { data: profile } = await saved.json();
+  assert.equal(profile.username, "legacy_account");
+  assert.equal(profile.firstName, "Alex");
+  assert.equal(profile.lastName, "Morgan");
+  const nameOnly = await update({ lastName: "Rivera" });
+  assert.equal(nameOnly.status, 200);
+  assert.equal((await nameOnly.json()).data.username, "legacy_account");
+  assert.equal((await (await post("/login", credentials)).json()).data.needsUsername, false);
+});
+
+test("trader views and historical copy alerts do not expose another trader's real name", async () => {
+  const pro = await user("ProTrader", "active"), copier = await user("CopyTrader", "active");
+  const connectionId = new mongoose.Types.ObjectId();
+  await User.updateOne({ _id: pro._id }, { $set: { username: "public_pro", firstName: "PrivatePro" } });
+  await User.updateOne({ _id: copier._id }, { $set: { username: "public_copier", firstName: "PrivateCopier" } });
+  const subscription = await CopySubscription.create({ proTraderId: pro._id, copierId: copier._id, exchangeConnectionId: connectionId });
+  const sourceId = new mongoose.Types.ObjectId();
+  await Trade.collection.insertOne({ _id: sourceId, userId: pro._id, pair: "XAUUSDT" });
+  const execution = await CopyExecution.create({ subscriptionId: subscription._id, sourceTradeId: sourceId, copierId: copier._id,
+    exchangeConnectionId: connectionId, status: "failed", reason: "Insufficient margin." });
+  await CopyNotification.create({ executionId: execution._id, userId: copier._id,
+    title: "Automatic copy failed: XAUUSDT", message: "PrivatePro Trader: Insufficient margin." });
+  const routes = [
+    [`/copy/traders/${pro._id}`, copier.cookie, "public_pro"],
+    ["/copy/subscriptions", copier.cookie, "public_pro"],
+    ["/pro/copiers", pro.cookie, "public_copier"],
+    ["/copy/notifications", copier.cookie, "public_pro"],
+  ] as const;
+  for (const [path, cookie, username] of routes) {
+    const response = await request(path, cookie, "GET");
+    assert.equal(response.status, 200, path);
+    const body = await response.text();
+    assert.ok(body.includes(username), path);
+    assert.doesNotMatch(body, /firstName|lastName|PrivatePro|PrivateCopier/, path);
+  }
 });
 
 test("login and refresh reject pending and suspended accounts", async () => {

@@ -6,6 +6,7 @@ import {
   // googleAuthCallback,
   logout,
   whoami,
+  updateProfile,
   refreshToken,
   resendSignupOtp,
   verifySignupOtp,
@@ -28,6 +29,7 @@ userAuthRouter.post("/login", loginLimiter, login); // User Login route
 userAuthRouter.post("/refresh", refreshToken); // User Refresh Token route
 
 userAuthRouter.get("/me", userAuthenticate, whoami); // User Info route
+userAuthRouter.patch("/me", userAuthenticate, updateProfile);
 
 userAuthRouter.post("/logout", userAuthenticate, logout); // User Logout route
 

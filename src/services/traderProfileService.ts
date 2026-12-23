@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import User from "../models/userModel.js";
+import User, { PUBLIC_TRADER_FIELDS } from "../models/userModel.js";
 import { Trade } from "../models/tradeModel.js";
 import { CopySubscription } from "../models/copySubscriptionModel.js";
 import { RankAward } from "../models/rankModel.js";
@@ -8,7 +8,7 @@ import { RANKS, performance, qualifies, retainedLevel } from "./rankRules.js";
 export async function getCopiers(proTraderId: mongoose.Types.ObjectId, now = new Date()) {
   const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
   const subscriptions = await CopySubscription.find({ proTraderId, active: true })
-    .populate("copierId", "firstName lastName traderID profilePhoto status")
+    .populate("copierId", `${PUBLIC_TRADER_FIELDS} status`)
     .populate("exchangeConnectionId", "exchange label isActive balanceUsdt balanceCheckedAt")
     .sort({ startedAt: -1 }).lean();
   const sources = await Trade.find({ userId: proTraderId, tradeOrigin: "pro" }).select("_id").lean();
@@ -39,7 +39,7 @@ export async function getCopiers(proTraderId: mongoose.Types.ObjectId, now = new
 }
 
 export async function traderProfile(proTraderId: mongoose.Types.ObjectId, viewerId?: mongoose.Types.ObjectId) {
-  const user = await User.findOne({ _id: proTraderId, role: "ProTrader", status: "active" }).select("firstName lastName traderID profilePhoto createdAt").lean();
+  const user = await User.findOne({ _id: proTraderId, role: "ProTrader", status: "active" }).select(`${PUBLIC_TRADER_FIELDS} createdAt`).lean();
   if (!user) return null;
   const [copiers, closed, activeTrades, subscription] = await Promise.all([
     getCopiers(proTraderId),

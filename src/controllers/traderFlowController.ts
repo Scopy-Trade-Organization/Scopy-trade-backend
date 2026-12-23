@@ -1,7 +1,7 @@
 import { adjustProBalance } from "../services/proBalanceService.js";
 import { Request, Response } from "express";
 import mongoose from "mongoose";
-import User from "../models/userModel.js";
+import User, { PUBLIC_TRADER_FIELDS } from "../models/userModel.js";
 import { CopySubscription, CopyNotification } from "../models/copySubscriptionModel.js";
 import { ExchangeConnection } from "../models/exchangeConnectionModel.js";
 import { RankAward } from "../models/rankModel.js";
@@ -9,6 +9,7 @@ import AuditLog from "../models/auditLogModel.js";
 import { traderProfile, getCopiers } from "../services/traderProfileService.js";
 import { RANKS } from "../services/rankRules.js";
 import { SUPPORTED_TRADE_EXCHANGES } from "../constants.js";
+import { copyFailureFallback, getCopyFailureMessages } from "../services/automaticCopyService.js";
 
 const handler = (fn: (req: Request, res: Response) => Promise<unknown>) => async (req: Request, res: Response) => {
   try { return await fn(req, res); }
@@ -64,7 +65,7 @@ export const stopCopying = handler(async (req, res) => {
 
 export const mySubscriptions = handler(async (req, res) => {
   const subscriptions = await CopySubscription.find({ copierId: req.user, active: true })
-    .populate("proTraderId", "firstName lastName traderID profilePhoto status")
+    .populate("proTraderId", `${PUBLIC_TRADER_FIELDS} status`)
     .populate("exchangeConnectionId", "exchange label isActive").sort({ startedAt: -1 }).lean();
   return res.json({ success: true, subscriptions });
 });
@@ -77,6 +78,9 @@ export const notifications = handler(async (req, res) => {
     CopyNotification.find({ userId: req.user }).sort({ createdAt: -1 }).skip((current - 1) * limit).limit(limit).lean(),
     CopyNotification.countDocuments({ userId: req.user }), CopyNotification.countDocuments({ userId: req.user, readAt: null }),
   ]);
+  const copyFailures = rows.filter(row => row.executionId || row.kind === "copy_failure");
+  const messages = await getCopyFailureMessages(copyFailures.flatMap(row => row.executionId ? [row.executionId] : []));
+  for (const row of copyFailures) row.message = messages.get(String(row.executionId)) ?? copyFailureFallback;
   return res.json({ success: true, notifications: rows, unread, page: current, pages: Math.max(1, Math.ceil(total / limit)) });
 });
 export const readNotification = handler(async (req, res) => {

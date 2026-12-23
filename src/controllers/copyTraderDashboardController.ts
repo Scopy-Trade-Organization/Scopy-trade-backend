@@ -1,5 +1,6 @@
 import { Request, Response } from "express";
 import { Trade } from "../models/tradeModel.js";
+import { PUBLIC_TRADER_FIELDS } from "../models/userModel.js";
 import { Transaction } from "../models/transactionModel.js";
 import mongoose from "mongoose";
 import { withCurrentMarketPrices } from "../services/tradeMarketPriceService.js";
@@ -16,7 +17,7 @@ export async function getActiveProTrades(req: Request, res: Response) {
       tradeOrigin: "pro",
       status: { $in: ["pending", "filled"] },
     })
-      .populate("userId", "firstName lastName traderID profilePhoto")
+      .populate("userId", PUBLIC_TRADER_FIELDS)
       .populate("exchangeConnectionId", "exchange label")
       .sort({ createdAt: -1 })
       .lean();
@@ -77,7 +78,7 @@ export async function getProTradeById(req: Request, res: Response) {
       tradeOrigin: "pro",
       status: { $in: ["pending", "filled"] },
     })
-      .populate("userId", "firstName lastName traderID profilePhoto")
+      .populate("userId", PUBLIC_TRADER_FIELDS)
       .populate("exchangeConnectionId", "exchange label")
       .lean();
 

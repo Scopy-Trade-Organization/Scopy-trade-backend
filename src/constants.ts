@@ -13,6 +13,12 @@ export const SUPPORTED_PAIRS = [
   "SUIUSDT",
   "AVAXUSDT",
   "ADAUSDT",
+  "NEARUSDT",
+  "PYTHUSDT",
+  "ICPUSDT",
+  "ARBUSDT",
+  "CRVUSDT",
+  "XAUUSDT",
 ] as const;
 export type SupportedPair = (typeof SUPPORTED_PAIRS)[number];
 

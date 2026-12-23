@@ -50,12 +50,28 @@ export async function enqueueAutomaticCopies(sourceTradeId: string) {
   await Trade.updateOne({ _id: source._id }, { $set: { copyFanoutAt: new Date() } });
 }
 
+type CopyFailureSource = { pair: string; userId: { username?: string | null } | null };
+export const copyFailureFallback = "We couldn't complete the automatic copy of this trade.";
+
+function copyFailureMessage(source: CopyFailureSource | null, reason: string | null | undefined) {
+  const username = source?.userId?.username;
+  const trade = `${source?.pair ? `${source.pair} trade` : "trade"} from ${username ? `@${username}` : "your pro trader"}`;
+  return `We couldn't complete the automatic copy of the ${trade}.${reason ? ` ${reason}` : ""}`;
+}
+
+// Older alerts recorded the pro trader's real name in their message.
+export async function getCopyFailureMessages(executionIds: mongoose.Types.ObjectId[]) {
+  if (!executionIds.length) return new Map<string, string>();
+  const executions = await CopyExecution.find({ _id: { $in: executionIds } }).select("sourceTradeId reason")
+    .populate<{ sourceTradeId: CopyFailureSource | null }>({ path: "sourceTradeId", select: "pair userId",
+      populate: { path: "userId", select: "username" } }).lean();
+  return new Map(executions.map(job => [String(job._id), copyFailureMessage(job.sourceTradeId, job.reason)]));
+}
+
 async function notifyFailure(job: { _id: mongoose.Types.ObjectId; copierId: mongoose.Types.ObjectId; sourceTradeId: mongoose.Types.ObjectId }, reason: string) {
-  const source = await Trade.findById(job.sourceTradeId).select("pair userId").populate("userId", "firstName lastName").lean();
-  const pro = source?.userId as unknown as { firstName?: string; lastName?: string };
+  const source = await Trade.findById(job.sourceTradeId).select("pair userId").populate<{ userId: CopyFailureSource["userId"] }>("userId", "username").lean();
   const title = `Automatic copy failed${source ? `: ${source.pair}` : ""}`;
-  const proName = [pro?.firstName, pro?.lastName].filter(Boolean).join(" ") || "your pro trader";
-  const message = `We couldn't complete the automatic copy of ${proName}'s${source?.pair ? ` ${source.pair}` : ""} trade. ${reason}`;
+  const message = copyFailureMessage(source, reason);
   await CopyNotification.updateOne({ executionId: job._id }, { $setOnInsert: {
     kind: "copy_failure", userId: job.copierId, title, message, emailLeaseUntil: new Date(),
   } }, { upsert: true });
@@ -72,7 +88,8 @@ export async function deliverCopyFailureEmails() {
     if (!notification) break;
     const claimed = { _id: notification._id, emailLeaseUntil: lease };
     try {
-      await sendCopyFailureEmail(notification.userId, notification.title, notification.message);
+      const messages = await getCopyFailureMessages(notification.executionId ? [notification.executionId] : []);
+      await sendCopyFailureEmail(notification.userId, notification.title, messages.get(String(notification.executionId)) ?? copyFailureFallback);
     } catch (error) {
       console.error("[automaticCopy] email delivery failed", JSON.stringify({ executionId: notification.executionId,
         copierId: notification.userId, errorCode: (error as { code?: string } | null)?.code }));

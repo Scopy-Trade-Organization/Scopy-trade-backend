@@ -41,4 +41,3 @@ server.listen(PORT, () => {
   console.log(`Server running at http://localhost:${PORT}`);
   console.log(`WebSocket available at ws://localhost:${PORT}/ws/trades`);
 });
-

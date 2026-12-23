@@ -6,6 +6,7 @@ import { Request, Response } from "express";
 import mongoose from "mongoose";
 import AuditLog from "../models/auditLogModel.js";
 import { Trade } from "../models/tradeModel.js";
+import { PUBLIC_TRADER_FIELDS } from "../models/userModel.js";
 import { ExchangeConnection } from "../models/exchangeConnectionModel.js";
 import {
   amendTradeOrder,
@@ -124,7 +125,7 @@ export const getProTradeCopiers = async (req: Request, res: Response) => {
 
     const copies = await Trade.find({ sourceTradeId: source._id, tradeOrigin: "copy" })
       .select("userId status tradeResult quantity entryFillPrice entryPrice exitPrice realizedPnl platformFee feeStatus closedAt")
-      .populate("userId", "firstName lastName traderID profilePhoto")
+      .populate("userId", PUBLIC_TRADER_FIELDS)
       .sort({ createdAt: 1 })
       .lean();
     const earnings = await Earning.find({ tradeId: { $in: copies.map(copy => copy._id) }, status: "COMPLETED" }).select("tradeId units").lean();
