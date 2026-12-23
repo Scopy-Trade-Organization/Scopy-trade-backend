@@ -25,6 +25,53 @@ export class ExchangeRequestError extends TradeRiskError {
     super("EXCHANGE_REJECTED", message);
   }
 }
+
+// Keep transport details out of public trade responses and error serialization.
+interface ExchangeResponseDetails {
+  code: string | number | undefined;
+  message: string | undefined;
+  orders: Array<{ code: string | number | undefined; message: string | undefined }> | undefined;
+}
+interface ExchangeFailureDiagnostic {
+  exchange?: ExchangeId;
+  method?: "GET" | "POST";
+  endpoint?: string;
+  httpStatus?: number | undefined;
+  transportCode?: string | undefined;
+  response?: ExchangeResponseDetails | undefined;
+}
+const exchangeFailures = new WeakMap<object, ExchangeFailureDiagnostic>();
+
+export function exchangeResponseDetails(data: any, sensitiveValues: string[] = []): ExchangeResponseDetails {
+  const code = (value: unknown) => typeof value === "number" ||
+    (typeof value === "string" && /^-?\d{1,12}$/.test(value)) ? value : undefined;
+  const message = (value: unknown) => {
+    if (typeof value !== "string") return undefined;
+    const redacted = sensitiveValues.reduce((text, secret) => secret ? text.split(secret).join("[redacted]") : text, value);
+    if (/https?:|origin[_ ]?string|api[_ -]?key|signature|passphrase|authorization|secret|token/i.test(redacted)) return undefined;
+    return redacted.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 300);
+  };
+  return {
+    code: code(data?.retCode ?? data?.code),
+    message: message(data?.retMsg ?? data?.msg ?? data?.message),
+    orders: Array.isArray(data?.data) ? data.data.slice(0, 5).flatMap((row: any) =>
+      row?.sCode == null ? [] : [{ code: code(row.sCode), message: message(row.sMsg) }]) : undefined,
+  };
+}
+
+export function withExchangeFailure(error: Error, details: ExchangeFailureDiagnostic) {
+  exchangeFailures.set(error, details);
+  return error;
+}
+
+export function exchangeFailureDetails(error: unknown): ExchangeFailureDiagnostic | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  return exchangeFailures.get(error) ?? (axios.isAxiosError(error) ? {
+    transportCode: error.code,
+    httpStatus: error.response?.status,
+    response: error.response && exchangeResponseDetails(error.response.data),
+  } : undefined);
+}
 const bitgetParameterNames = new Set([
   "category", "symbol", "orderId", "clientOid", "qty", "price", "side", "posSide", "orderType",
   "marginMode", "reduceOnly", "type", "tpslMode", "takeProfit", "stopLoss", "tpTriggerBy", "slTriggerBy",
@@ -112,8 +159,16 @@ export function exchangeApi(exchange: ExchangeId, credentials: RawCredentials) {
             };
     }
     let data: any;
+    let httpStatus: number | undefined;
+    const fail = (error: TradeRiskError, transportCode?: string): never => {
+      throw withExchangeFailure(error, {
+        exchange, method, endpoint: path, httpStatus, transportCode,
+        response: data == null ? undefined : exchangeResponseDetails(data, [credentials.apiKey, credentials.apiSecret,
+          credentials.passphrase ?? "", headers["X-BAPI-SIGN"] ?? headers["OK-ACCESS-SIGN"] ?? headers["ACCESS-SIGN"] ?? ""]),
+      });
+    };
     try {
-      ({ data } = await http.request({
+      ({ data, status: httpStatus } = await http.request({
         method,
         url: base + target,
         headers,
@@ -121,28 +176,30 @@ export function exchangeApi(exchange: ExchangeId, credentials: RawCredentials) {
         "axios-retry": { retries: method === "GET" ? 2 : 0 },
       }));
     } catch (error) {
-      const code = axios.isAxiosError(error) ? bitgetCode(error.response?.data?.code) : undefined;
-      const status = axios.isAxiosError(error) ? error.response?.status : undefined;
-      if (exchange === "bitget" && code && status && [400, 401, 403, 429].includes(status) && !bitgetUnconfirmedCodes.has(code)) {
-        throw bitgetRejection(code, axios.isAxiosError(error) ? error.response?.data?.msg : undefined, method, path);
+      const transport = axios.isAxiosError(error) ? error : undefined;
+      data = transport?.response?.data;
+      httpStatus = transport?.response?.status;
+      const code = bitgetCode(data?.code);
+      if (exchange === "bitget" && code && httpStatus && [400, 401, 403, 429].includes(httpStatus) && !bitgetUnconfirmedCodes.has(code)) {
+        fail(bitgetRejection(code, data?.msg, method, path), transport?.code);
       }
-      throw new TradeRiskError(
+      fail(new TradeRiskError(
         "EXCHANGE_UNAVAILABLE",
         `${exchange.toUpperCase()} could not confirm the request. Check the exchange before retrying an order.`,
-      );
+      ), transport?.code);
     }
     const code = exchange === "bybit" ? data?.retCode : data?.code;
     const success =
       exchange === "bybit" ? 0 : exchange === "okx" ? "0" : "00000";
     if (exchange === "bitget" && bitgetUnconfirmedCodes.has(code)) {
-      throw new TradeRiskError("EXCHANGE_UNAVAILABLE",
-        `BITGET could not confirm the request (code ${code}). Reconcile the saved client order ID before retrying.`);
+      fail(new TradeRiskError("EXCHANGE_UNAVAILABLE",
+        `BITGET could not confirm the request (code ${code}). Reconcile the saved client order ID before retrying.`));
     }
     if (exchange === "bitget" && bitgetCode(code) && code !== success && !allowedCodes.includes(code)) {
-      throw bitgetRejection(code, data?.msg, method, path);
+      fail(bitgetRejection(code, data?.msg, method, path));
     }
     if (code !== success && !allowedCodes.includes(code))
-      throw new TradeRiskError(
+      fail(new TradeRiskError(
         "EXCHANGE_REJECTED",
         `${exchange.toUpperCase()} rejected the ${method === "GET" ? "account lookup" : "configuration or order request"} (code ${String(
           code,
@@ -152,16 +209,16 @@ export function exchangeApi(exchange: ExchangeId, credentials: RawCredentials) {
             0,
             20,
           )}). Check account mode, permissions and available margin.`,
-      );
+      ));
     if (
       exchange === "okx" &&
       Array.isArray(data?.data) &&
       data.data.some((item: any) => item.sCode && item.sCode !== "0")
     )
-      throw new TradeRiskError(
+      fail(new TradeRiskError(
         "EXCHANGE_REJECTED",
         "OKX rejected the order or protection request. Check account mode and order limits.",
-      );
+      ));
     return data;
   };
 }

@@ -26,10 +26,11 @@ import {
 import { queueTradeEmail } from "../services/emailService.js";
 import { getProfitShareSummary } from "../services/profitSharingService.js";
 import { triggerCopiedTradeClosures } from "./copiedTradeUpdateService.js";
+import { exchangeFailureDetails, exchangeResponseDetails } from "./exchangeApiService.js";
 
 
-export type TradeOutcome = { status: number; body: Record<string, any> };
-const tradeOutcome = (status: number, body: Record<string, any>): TradeOutcome => ({ status, body });
+export type TradeOutcome = { status: number; body: Record<string, any>;
+  diagnostics?: Record<string, unknown> & { exchangeFailure?: ReturnType<typeof exchangeFailureDetails> } };
 
 export interface ExecutionDependencies {
   getFuturesContext?: typeof getFuturesContext;
@@ -45,6 +46,13 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
   let lockToken: string | undefined;
   let attempt: any;
   let lockedConnectionId: string | undefined;
+  let exchange: ExchangeId | undefined;
+  let stage = "validate_trade";
+  let orderResponse: ReturnType<typeof exchangeResponseDetails> | undefined;
+  const diagnosticContext = () => ({ stage, exchange, orderResponse, tradeId: attempt?._id,
+    clientOrderId: attempt?.exchangeClientOrderId, exchangeOrderId: attempt?.exchangeOrderId });
+  const tradeOutcome = (status: number, body: Record<string, any>, diagnostics: TradeOutcome["diagnostics"] = status === 201 ? undefined : diagnosticContext()): TradeOutcome =>
+    ({ status, body, ...(diagnostics ? { diagnostics } : {}) });
   try {
     const {
       sourceTradeId,
@@ -135,6 +143,7 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
     }
 
     // ── 3. Fetch & validate the exchange connection ──────────────────────────
+    stage = "load_connection";
     const connection = await ExchangeConnection.findOne({
       _id: exchangeConnectionId,
       userId,
@@ -148,6 +157,8 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
           "Exchange connection not found or does not belong to your account.",
       });
     }
+    exchange = connection.exchange as ExchangeId;
+    stage = "check_existing_trade_and_lock_connection";
 
     // ── 3b. Validate exchange is supported for trading ───────────────────────
     if (!SUPPORTED_TRADE_EXCHANGES.includes(connection.exchange as ExchangeId)) {
@@ -208,12 +219,16 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
         : {}),
     };
 
+    stage = "decrypt_credentials";
     const rawCreds = decryptCredentials(storedCreds);
 
-    const exchange = connection.exchange as ExchangeId;
+    stage = "prepare_exchange_pair";
     if (exchange === "bitget") await prepareBitgetPair(rawCreds, normalizedPair);
+    stage = "plan_and_size_trade";
     const { sizing, context, tradePricesRebased: rebaseForTestnet } = await planTrade(exchange, rawCreds, parameters, dependencies);
+    stage = "configure_leverage";
     await (dependencies.configureLeverage ?? configureLeverage)(exchange, rawCreds, context, sizing);
+    stage = "recheck_available_margin";
     const availableAtSubmission = await (dependencies.refreshAvailableFuturesBalance ?? refreshAvailableFuturesBalance)(exchange, rawCreds, context);
     if (new D(sizing.estimatedRiskAmount).gt(new D(availableAtSubmission).mul("0.02")) || new D(sizing.initialMargin).plus(sizing.marginReserve).gt(availableAtSubmission)) {
       throw new TradeRiskError("BALANCE_CHANGED", "Available futures margin changed while preparing the trade. Refresh and try again; no entry was submitted.");
@@ -224,6 +239,7 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
       return tradeOutcome(402, { success: false, code: "PROFIT_SHARE_DUE", message: "Settle your outstanding profit share in your dashboard before copying another trade." });
     }
     const exchangeClientOrderId = `sc${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+    stage = "persist_order_attempt";
     // Save the client ID before the network call. A lost response is reconciled, never blindly retried.
     attempt = await Trade.create({ userId, pair: normalizedPair, direction: parameters.direction,
       tp: sizing.takeProfitPrice, sl: sizing.stopLossPrice, notes: parameters.notes, tradeOrigin: isProTrade ? "pro" : "copy",
@@ -235,12 +251,16 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
     const orderParams = { credentials: rawCreds, pair: normalizedPair, direction: parameters.direction as "buy" | "sell",
       clientOrderId: exchangeClientOrderId, quantity: sizing.positionQuantity, entryPrice: sizing.entryPrice,
       tp: sizing.takeProfitPrice, sl: sizing.stopLossPrice, sizing, marginMode: context.marginMode };
+    stage = "place_order";
     orderSubmitted = true;
     const placed = await (dependencies.placeOrder ?? placeOrder)(exchange, orderParams);
-    if (!placed.orderId) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", "No exchange order ID was returned. Check the exchange before retrying.");
+    orderResponse = exchangeResponseDetails(placed.raw, [rawCreds.apiKey, rawCreds.apiSecret, rawCreds.passphrase ?? ""]);
+    if (!placed.orderId) throw new TradeRiskError("ORDER_REVIEW_REQUIRED", `${exchange === "okx" ? "OKX did not return an order ID." : "No exchange order ID was returned."} Check the exchange before retrying.`);
+    stage = "persist_exchange_order";
     attempt.exchangeOrderId = placed.orderId;
     attempt.rawOrderResponse = { sizing, exchangeMode: getExchangeMode(), order: placed.raw };
     await attempt.save();
+    stage = "verify_order_protection";
     try {
       await (dependencies.verifyOrRecoverProtection ?? verifyOrRecoverProtection)(exchange, { ...orderParams,
         tradeId: String(attempt._id), orderId: placed.orderId, clientOrderId: exchangeClientOrderId, orderQuantity: sizing.orderQuantity });
@@ -266,13 +286,15 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
         if (error.recovery === "closed" && error.exitPrice) await processTradeClose(String(attempt._id), error.exitPrice, "manual");
         if (error.recovery === "review") await (dependencies.startMonitoring ?? (id => getTradeMonitorService().startMonitoring(id)))(String(attempt._id)).catch(() => undefined);
         return tradeOutcome(502, { success: false, code: error.recovery === "review" ? "ORDER_REVIEW_REQUIRED" : error.code,
-          message: error.message, tradeId: String(attempt._id), exchangeOrderId: placed.orderId, recovery: error.recovery, protectionDiagnostics: error.diagnostics });
+          message: error.message, tradeId: String(attempt._id), exchangeOrderId: placed.orderId, recovery: error.recovery, protectionDiagnostics: error.diagnostics },
+        { ...diagnosticContext(), protectionExchangeFailures: error.exchangeFailures });
       }
       throw error;
     }
     attempt.protectionStatus = "confirmed";
     attempt.protectionCheckedAt = new Date();
     await attempt.save();
+    stage = "start_monitoring_and_recheck_protection";
     let trade = attempt;
     let monitoringWarning: string | null = null;
     try {
@@ -301,7 +323,7 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
     if (trade.protectionStatus !== "confirmed") {
       return tradeOutcome(502, { success: false, code: trade.protectionStatus === "review" ? "ORDER_REVIEW_REQUIRED" : "STOP_LOSS_PROTECTION_FAILED",
         message: trade.protectionError || "Stop-loss protection requires exchange review.", tradeId: String(trade._id), exchangeOrderId: trade.exchangeOrderId,
-        protectionDiagnostics: trade.protectionDiagnostics });
+        protectionDiagnostics: trade.protectionDiagnostics }, diagnosticContext());
     }
     queueTradeEmail(userId, isProTrade ? "opened" : "copied", {
       pair: trade.pair,
@@ -343,13 +365,15 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
       },
     });
   } catch (err) {
+    const diagnostics = { ...diagnosticContext(), errorName: err instanceof Error ? err.name : undefined,
+      errorCode: err instanceof TradeRiskError ? err.code : undefined, exchangeFailure: exchangeFailureDetails(err) };
     const safeMessage = err instanceof TradeRiskError ? err.message : "The exchange could not complete or confirm this trade. Check its order history before retrying.";
     if (attempt && orderSubmitted) {
       const rejected = err instanceof TradeRiskError && err.code === "EXCHANGE_REJECTED";
       await Trade.updateOne({ _id: attempt._id }, { $set: { ...(rejected ? { status: "failed" } : {}),
         protectionStatus: rejected ? "failed" : "review", protectionError: safeMessage, monitoringError: safeMessage } }).catch(() => undefined);
       return tradeOutcome(502, { success: false, message: safeMessage, code: rejected ? err.code : "ORDER_REVIEW_REQUIRED",
-        tradeId: String(attempt._id), clientOrderId: attempt.exchangeClientOrderId });
+        tradeId: String(attempt._id), clientOrderId: attempt.exchangeClientOrderId }, diagnostics);
     }
     if (err instanceof TradeRiskError) {
       if (err.details?.accountConfiguration && (lockedConnectionId || body.exchangeConnectionId)) {
@@ -367,9 +391,9 @@ export async function executeTrade(userId: mongoose.Types.ObjectId, body: Record
         ...(err.details?.accountConfiguration
           ? { accountConfiguration: err.details.accountConfiguration }
           : {}),
-      });
+      }, diagnostics);
     }
-    return tradeOutcome(503, { success: false, message: "Trade preparation is unavailable. Check the connected futures account and try again." });
+    return tradeOutcome(503, { success: false, message: "Trade preparation is unavailable. Check the connected futures account and try again." }, diagnostics);
   } finally {
     if (lockedConnectionId && lockToken) await ExchangeConnection.updateOne({ _id: lockedConnectionId, executionLockToken: lockToken },
       { $unset: { executionLockToken: 1, executionLockUntil: 1 } }).catch(() => undefined);

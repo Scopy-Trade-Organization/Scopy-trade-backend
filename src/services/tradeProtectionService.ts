@@ -2,7 +2,7 @@ import { BITGET_CATEGORY, bitgetPositions, bitgetStrategies, bitgetOrderHistory,
 export { bitgetProtectionSide } from "./bitgetUtaService.js";
 import { randomUUID } from "node:crypto";
 import type { ExchangeId, RawCredentials } from "../types/index.js";
-import { exchangeApi, ExchangeRequestError, type ExchangeFailureDetails, type ExchangeRequest } from "./exchangeApiService.js";
+import { exchangeApi, exchangeFailureDetails, ExchangeRequestError, type ExchangeFailureDetails, type ExchangeRequest } from "./exchangeApiService.js";
 import { futuresSymbol } from "./futuresExchangeService.js";
 import { D, decimal, TradeRiskError, type RiskSnapshot } from "./tradeRiskService.js";
 import { Trade } from "../models/tradeModel.js";
@@ -27,6 +27,7 @@ export interface ProtectionDiagnostic {
 }
 export class ProtectionFailure extends TradeRiskError {
   diagnostics: ProtectionDiagnostic[] = [];
+  exchangeFailures: Record<string, unknown>[] = [];
   constructor(public orderId: string, public recovery: "cancelled" | "closed" | "review", public exitPrice: string | null = null, public closedQuantity?: string, public entryFillPrice?: string) {
     super("STOP_LOSS_PROTECTION_FAILED", recovery === "review"
       ? "Stop-loss protection could not be confirmed and recovery is unresolved. Check your exchange position immediately; this trade needs review."
@@ -303,7 +304,10 @@ async function recoverUnprotected(exchange: ExchangeId, p: ProtectedOrder, api: 
 
 export async function verifyOrRecoverProtection(exchange: ExchangeId, p: ProtectedOrder, api = exchangeApi(exchange, p.credentials)) {
   const diagnostics: ProtectionDiagnostic[] = [];
+  const exchangeFailures: Record<string, unknown>[] = [];
   const recordError = (stage: ProtectionDiagnostic["stage"], error: unknown) => {
+    const exchangeFailure = exchangeFailureDetails(error);
+    if (exchangeFailure) exchangeFailures.push({ stage, ...exchangeFailure });
     // Never retain arbitrary transport errors, which may contain signed requests or credentials.
     diagnostics.push(error instanceof TradeRiskError
       ? { stage, code: error.code, message: error.message, ...(error instanceof ExchangeRequestError ? { request: error.details } : {}) }
@@ -328,6 +332,7 @@ export async function verifyOrRecoverProtection(exchange: ExchangeId, p: Protect
   } catch (error) { recordError("repair", error); }
   const failure = await recoverUnprotected(exchange, p, api);
   failure.diagnostics = diagnostics;
+  failure.exchangeFailures = exchangeFailures;
   console.warn("[tradeProtection] Protection failed", JSON.stringify({ exchange, symbol: p.pair, orderId: p.orderId, recovery: failure.recovery, diagnostics }));
   throw failure;
 }

@@ -12,12 +12,12 @@ import type { AddressInfo } from "node:net";
 import { MongoMemoryReplSet } from "mongodb-memory-server";
 import User from "../src/models/userModel.js";
 import { Trade } from "../src/models/tradeModel.js";
-import { CopySubscription, CopyExecution, CopyExecutionLock } from "../src/models/copySubscriptionModel.js";
+import { CopySubscription, CopyExecution, CopyExecutionLock, CopyNotification } from "../src/models/copySubscriptionModel.js";
 import { ExchangeConnection } from "../src/models/exchangeConnectionModel.js";
 import proRouter from "../src/routes/proTraderDashboardRoutes.js";
 import copyRouter from "../src/routes/copyTraderDashboardRoutes.js";
 import { signRefreshToken, signAccessToken } from "../src/helpers/jwtHelper.js";
-import { drainCopyQueue, enqueueAutomaticCopies } from "../src/services/automaticCopyService.js";
+import { deliverCopyFailureEmails, drainCopyQueue, enqueueAutomaticCopies } from "../src/services/automaticCopyService.js";
 import { getProfitShareSummary } from "../src/services/profitSharingService.js";
 
 let database: MongoMemoryReplSet;
@@ -180,6 +180,58 @@ test("pending pro entries can be copied before filling, while protection under r
       }
     }
   }
+});
+
+test("a rejected automatic copy logs the exchange response and retries its failure email without repeating the order", async (t) => {
+  const pro = await user("ProTrader", "active"), copier = await user("CopyTrader", "active");
+  const sourceId = new mongoose.Types.ObjectId(), connectionId = new mongoose.Types.ObjectId();
+  const subscription = await CopySubscription.create({ copierId: copier._id, proTraderId: pro._id,
+    exchangeConnectionId: connectionId, startedAt: new Date(Date.now() - 5000) });
+  await Trade.collection.insertOne({ _id: sourceId, userId: pro._id, tradeOrigin: "pro", pair: "LINKUSDT", status: "filled",
+    protectionStatus: "confirmed", createdAt: new Date() });
+  await enqueueAutomaticCopies(String(sourceId));
+  // Older queue documents can predate the scheduling field.
+  await CopyExecution.updateOne({ subscriptionId: subscription._id }, { $unset: { availableAt: 1 } });
+
+  const warnings = t.mock.method(console, "warn", () => undefined);
+  t.mock.method(console, "error", () => undefined);
+  let executions = 0;
+  const dependencies = { executeTrade: async () => {
+    executions++;
+    return { status: 502, body: { code: "EXCHANGE_REJECTED", message: "Bybit rejected the order." },
+      diagnostics: { stage: "place_order", exchangeFailure: { response: { code: 110007, message: "Insufficient available balance", orders: undefined } } } };
+  } };
+  await drainCopyQueue(dependencies);
+  const job = await CopyExecution.findOne({ subscriptionId: subscription._id }).lean();
+  assert.ok(job);
+  assert.equal(job.status, "failed");
+  const entry = warnings.mock.calls.find(call => call.arguments[0] === "[automaticCopy] failed");
+  assert.ok(entry);
+  const log = JSON.parse(entry.arguments[1]);
+  assert.equal(log.copierId, String(copier._id));
+  assert.equal(log.exchangeConnectionId, String(connectionId));
+  assert.equal(log.executionDiagnostics.exchangeFailure.response.code, 110007);
+
+  let attempts = 0;
+  const delivered: any[] = [];
+  t.mock.method(nodemailer, "createTransport", () => ({ sendMail: async (mail: any) => {
+    if (++attempts === 1) throw new Error("SMTP temporarily unavailable");
+    delivered.push(mail);
+  } }) as any);
+  await deliverCopyFailureEmails();
+  const notification = await CopyNotification.findOne({ executionId: job._id }).lean();
+  assert.ok(notification?.emailLastError);
+  assert.equal(notification.emailSentAt, null);
+  await CopyNotification.updateOne({ _id: notification._id }, { $set: { emailLeaseUntil: new Date(0) } });
+  await Promise.all([deliverCopyFailureEmails(), deliverCopyFailureEmails()]);
+  await drainCopyQueue(dependencies);
+  await deliverCopyFailureEmails();
+  assert.equal(executions, 1);
+  assert.equal(attempts, 2);
+  assert.equal(delivered[0].to, `${copier._id}@example.com`);
+  assert.match(delivered[0].subject, /LINKUSDT/);
+  assert.match(delivered[0].text, /insufficient funds or margin/);
+  assert.ok((await CopyNotification.findById(notification._id).lean())?.emailSentAt);
 });
 
 test("source protection recovery resumes a queued copy; persistent review has bounded rechecks and durable evidence", async () => {

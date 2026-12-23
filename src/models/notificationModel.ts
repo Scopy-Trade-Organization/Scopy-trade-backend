@@ -14,6 +14,7 @@ const schema = new Schema({
   emailLastError: { type: String, default: null },
 }, { timestamps: true });
 schema.index({ userId: 1, readAt: 1, createdAt: -1 });
+schema.index({ kind: 1, emailSentAt: 1, emailLeaseUntil: 1 });
 schema.index({ executionId: 1 }, { unique: true, partialFilterExpression: { executionId: { $type: "objectId" } } });
 schema.index({ settlementId: 1, kind: 1 }, { unique: true, partialFilterExpression: { settlementId: { $type: "objectId" } } });
 export const Notification = model("Notification", schema);

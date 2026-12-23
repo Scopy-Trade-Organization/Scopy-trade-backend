@@ -7,7 +7,7 @@ import {
   setBitgetPositionProtection,
 } from "./tradeProtectionService.js";
 import { D, decimal, TradeRiskError, type RiskSnapshot } from "./tradeRiskService.js";
-import { exchangeApi } from "./exchangeApiService.js";
+import { exchangeApi, exchangeResponseDetails, withExchangeFailure } from "./exchangeApiService.js";
 import crypto from "crypto";
 import { Trade } from "../models/tradeModel.js";
 import { cachedBitgetEntry, recordEntryFill, submitRecordedClose } from "./tradeFillService.js";
@@ -193,12 +193,7 @@ async function placeOkxOrder(p: PlaceOrderParams): Promise<PlacedOrderResult> {
     ],
   });
   const orderId = result.data?.[0]?.ordId;
-  if (!orderId)
-    throw new TradeRiskError(
-      "ORDER_REVIEW_REQUIRED",
-      "OKX did not return an order ID. Check the exchange before retrying.",
-    );
-  return { orderId: String(orderId), raw: result };
+  return { orderId: String(orderId || ""), raw: result };
 }
 
 async function placeBitgetOrder(
@@ -223,35 +218,41 @@ async function placeBitgetOrder(
   return { orderId: String(raw.data?.orderId || ""), raw };
 }
 
+function tickerError(exchange: ExchangeId, endpoint: string, data: unknown, message: string) {
+  return withExchangeFailure(new Error(message), { exchange, method: "GET", endpoint, response: exchangeResponseDetails(data) });
+}
+
 async function getBybitCurrentPrice(pair: string): Promise<CurrentPriceResult> {
   const baseUrl = getExchangeRestUrl("bybit");
   const normalizedPair = normalizePairForExchange("bybit", pair);
+  const endpoint = "/v5/market/tickers";
 
-  const { data } = await http.get(`${baseUrl}/v5/market/tickers`, {
+  const { data } = await http.get(baseUrl + endpoint, {
     params: { category: "linear", symbol: normalizedPair },
   });
 
   if (data.retCode !== 0)
-    throw new Error(data.retMsg || "Bybit ticker failed.");
+    throw tickerError("bybit", endpoint, data, data.retMsg || "Bybit ticker failed.");
   const ticker = data.result?.list?.[0];
-  if (!ticker?.lastPrice) throw new Error("Bybit returned an invalid ticker.");
+  if (!ticker?.lastPrice) throw tickerError("bybit", endpoint, data, "Bybit returned an invalid ticker.");
 
   return { price: String(ticker.lastPrice), raw: data };
 }
 
 async function getOkxCurrentPrice(pair: string): Promise<CurrentPriceResult> {
   const normalizedPair = normalizePairForExchange("okx", pair);
+  const endpoint = "/api/v5/market/ticker";
 
   const { data } = await http.get(
-    getExchangeRestUrl("okx") + "/api/v5/market/ticker",
+    getExchangeRestUrl("okx") + endpoint,
     {
       params: { instId: normalizedPair },
     },
   );
 
-  if (data.code !== "0") throw new Error(data.msg || "OKX ticker failed.");
+  if (data.code !== "0") throw tickerError("okx", endpoint, data, data.msg || "OKX ticker failed.");
   const ticker = data.data?.[0];
-  if (!ticker?.last) throw new Error("OKX returned an invalid ticker.");
+  if (!ticker?.last) throw tickerError("okx", endpoint, data, "OKX returned an invalid ticker.");
 
   return { price: String(ticker.last), raw: data };
 }
@@ -260,9 +261,10 @@ async function getBitgetCurrentPrice(
   pair: string,
 ): Promise<CurrentPriceResult> {
   const normalizedPair = normalizePairForExchange("bitget", pair);
+  const endpoint = "/api/v3/market/tickers";
 
   const { data } = await http.get(
-    getExchangeRestUrl("bitget") + "/api/v3/market/tickers",
+    getExchangeRestUrl("bitget") + endpoint,
     {
       params: { symbol: normalizedPair, category: BITGET_CATEGORY },
       headers: {
@@ -272,9 +274,9 @@ async function getBitgetCurrentPrice(
   );
 
   if (data.code !== "00000")
-    throw new Error(data.msg || "Bitget ticker failed.");
+    throw tickerError("bitget", endpoint, data, data.msg || "Bitget ticker failed.");
   const ticker = data.data?.[0];
-  if (!ticker?.lastPrice) throw new Error("Bitget returned an invalid ticker.");
+  if (!ticker?.lastPrice) throw tickerError("bitget", endpoint, data, "Bitget returned an invalid ticker.");
 
   return { price: String(ticker.lastPrice), raw: data };
 }

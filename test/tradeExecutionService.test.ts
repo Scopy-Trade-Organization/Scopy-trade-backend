@@ -379,6 +379,28 @@ test("lost POST response keeps the saved client ID for reconciliation without re
   assert.equal((await executeTrade(f.userId, f.body, true, f.dependencies)).status, 409);
 });
 
+test("exchange rejection diagnostics include response codes and redact credentials from exchange messages", async t => {
+  const f = await fixture();
+  delete f.dependencies.placeOrder;
+  t.mock.method(http, "get", async () => ({ data: { retCode: 0, time: Date.now() } }));
+  t.mock.method(http, "request", async ({ headers }: any) => ({ status: 200, data: {
+    retCode: 110007, retMsg: `Insufficient available balance for test-key, ${headers["X-BAPI-SIGN"]}`,
+    result: { echoedRequest: "test-secret" },
+  } }));
+
+  const result = await executeTrade(f.userId, f.body, true, f.dependencies);
+  assert.equal(result.status, 502);
+  assert.equal(result.body.code, "EXCHANGE_REJECTED");
+  assert.equal(result.body.diagnostics, undefined);
+  assert.equal(result.diagnostics?.stage, "place_order");
+  const failure = result.diagnostics?.exchangeFailure;
+  assert.equal(failure?.endpoint, "/v5/order/create");
+  assert.equal(failure?.httpStatus, 200);
+  assert.equal(failure?.response?.code, 110007);
+  assert.equal(failure?.response?.message, "Insufficient available balance for [redacted], [redacted]");
+  assert.doesNotMatch(JSON.stringify(result), /test-key|test-secret|echoedRequest/);
+});
+
 test("manual close recovers a lost entry response by client ID and cancels the confirmed order", async t => {
   const f = await fixture();
   f.dependencies.placeOrder = async () => { throw new Error("Response lost"); };
